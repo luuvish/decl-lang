@@ -1,0 +1,70 @@
+[
+  {
+    "name": "ir_roundtrip_service_graph",
+    "op": "ir_roundtrip",
+    "source": "tests/ir/service_graph.decl"
+  },
+  {
+    "name": "eval_default_equivalence",
+    "op": "eval_default",
+    "source": "tests/ir/service_graph.decl"
+  },
+  {
+    "name": "validate_valid_input",
+    "op": "validate_bound",
+    "source": "tests/ir/service_graph.decl",
+    "input_json": "{\"services\":[{\"host\":\"edge.internal\",\"port\":8443,\"replicas\":4},{\"host\":\"cache.internal\",\"port\":6379,\"replicas\":2}],\"links\":[{\"source\":\"$.services[0]\",\"target\":\"$.services[1]\"}]}"
+  },
+  {
+    "name": "validate_self_link_error",
+    "op": "validate_bound",
+    "source": "tests/ir/service_graph.decl",
+    "input_json": "{\"services\":[{\"host\":\"api.internal\",\"port\":8080,\"replicas\":2}],\"links\":[{\"source\":\"$.services[0]\",\"target\":\"$.services[0]\"}]}"
+  },
+  {
+    "name": "validate_replica_warning",
+    "op": "validate_bound",
+    "source": "tests/ir/service_graph.decl",
+    "input_json": "{\"services\":[{\"host\":\"api.internal\",\"port\":8080,\"replicas\":24}],\"links\":[]}"
+  },
+  {
+    "name": "lossless_float_and_int_value_input",
+    "op": "lossless_value_input",
+    "source": "tests/ir/service_graph.decl"
+  },
+  {
+    "name": "programmatic_nullish_bool_no_e4052",
+    "op": "programmatic_no_e4052"
+  },
+  {
+    "name": "multi_module_universe_ir",
+    "op": "universe_ir",
+    "entry": "examples/svcgraph/main.decl",
+    "outputs": [
+      "prod"
+    ]
+  },
+  {
+    "name": "inspect_service_graph",
+    "op": "inspect",
+    "source": "tests/ir/service_graph.decl"
+  },
+  {
+    "name": "fail_closed_unknown_version",
+    "op": "parse_ir_raw",
+    "file": "<ir>",
+    "raw": "{\"ir_version\":\"2.0\",\"entry\":\"m\",\"modules\":[{\"id\":\"m\",\"declarations\":[]}]}"
+  },
+  {
+    "name": "fail_closed_nan_float",
+    "op": "parse_ir_raw",
+    "file": "<ir>",
+    "raw": "{\"ir_version\":\"1.0\",\"entry\":\"m\",\"modules\":[{\"id\":\"m\",\"declarations\":[{\"d\":\"const\",\"name\":\"x\",\"expr\":{\"e\":\"lit\",\"value\":{\"k\":\"float\",\"v\":\"NaN\"}}}]}]}"
+  },
+  {
+    "name": "fail_closed_unpermitted_extension",
+    "op": "compile_raw",
+    "file": "<ir>",
+    "raw": "{\"ir_version\":\"1.0\",\"entry\":\"m\",\"modules\":[{\"id\":\"m\",\"declarations\":[]}],\"extensions\":[\"host.db\"]}"
+  }
+]

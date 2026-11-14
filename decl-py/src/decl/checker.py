@@ -51,8 +51,128 @@ def _str_shaped(k: dict[str, Any]) -> bool:
     )
 
 
+def _is_bool_op(e: Any) -> bool:
+    return isinstance(e, dict) and e.get("e") == "bin" and e["op"] in ("&&", "||")
+
+
+def _walk_surface_expr(e: Any, on_err: Any) -> None:
+    if isinstance(e, list):
+        for x in e:
+            _walk_surface_expr(x, on_err)
+        return
+    if not isinstance(e, dict):
+        return
+    if e.get("e") == "bin" and e["op"] == "??" and (_is_bool_op(e["l"]) or _is_bool_op(e["r"])):
+        on_err()
+    for v in e.values():
+        if isinstance(v, (list, dict)):
+            _walk_surface_expr(v, on_err)
+
+
+def _walk_member_surface(m: dict[str, Any], on_err: Any) -> None:
+    k = m["m"]
+    if k == "value":
+        _walk_type_surface(m["type"], on_err)
+        if m.get("dflt"):
+            _walk_surface_expr(m["dflt"], on_err)
+    elif k == "derived":
+        _walk_type_surface(m.get("type"), on_err)
+        _walk_surface_expr(m["expr"], on_err)
+    elif k == "context":
+        _walk_type_surface(m["type"], on_err)
+    elif k == "assert":
+        _walk_surface_expr(m["cond"], on_err)
+    elif k == "when":
+        _walk_surface_expr(m["cond"], on_err)
+        for b in m["body"]:
+            _walk_member_surface(b, on_err)
+
+
+def _walk_type_surface(t: dict[str, Any] | None, on_err: Any) -> None:
+    if not t:
+        return
+    k = t["k"]
+    if k == "record":
+        for m in t["members"]:
+            _walk_member_surface(m, on_err)
+    elif k == "map":
+        _walk_type_surface(t["key"], on_err)
+        _walk_type_surface(t["val"], on_err)
+    elif k == "array":
+        _walk_type_surface(t["elem"], on_err)
+    elif k in ("union", "isect"):
+        for a in t["arms"]:
+            _walk_type_surface(a, on_err)
+    elif k == "func":
+        for p in t["params"]:
+            _walk_type_surface(p, on_err)
+        _walk_type_surface(t["ret"], on_err)
+    elif k == "named":
+        for a in t["args"]:
+            _walk_type_surface(a, on_err)
+        if t.get("ext"):
+            _walk_type_surface(t["ext"], on_err)
+        for p in t.get("preds") or []:
+            _walk_surface_expr(p, on_err)
+
+
+def check_surface(decls: list[Any]) -> list[Any]:
+    """Run surface-syntax checks (`E4052`) on parsed ASTs before IR lowering."""
+    out: list[Any] = []
+    for d in decls:
+        loc = d.get("loc")
+
+        def on_err(_loc: Any = loc) -> None:
+            entry: dict[str, Any] = {
+                "code": "E4052",
+                "message": "`??` mixed with `&&`/`||` without parentheses",
+                "severity": "error",
+                "path": "",
+            }
+            if _loc is not None:
+                entry["loc"] = _loc
+            out.append(entry)
+
+        k = d["d"]
+        if k == "type":
+            _walk_type_surface(d["type"], on_err)
+        elif k == "const":
+            _walk_type_surface(d.get("type"), on_err)
+            _walk_surface_expr(d["expr"], on_err)
+        elif k == "func":
+            for p in d["params"]:
+                _walk_type_surface(p.get("type"), on_err)
+            _walk_type_surface(d.get("ret"), on_err)
+            _walk_surface_expr(d["body"], on_err)
+        elif k == "output":
+            _walk_type_surface(d["type"], on_err)
+            _walk_surface_expr(d["expr"], on_err)
+        elif k == "input":
+            _walk_type_surface(d["type"], on_err)
+            if d.get("fallback"):
+                _walk_surface_expr(d["fallback"], on_err)
+    return out
+
+
+def check_semantic_module(
+    decls: list[Any], linked: Env | None = None, hooks: dict[str, Any] | None = None
+) -> list[Any]:
+    """Check a module without surface-syntax-only rules (`E4052`)."""
+    return _check_module_impl(decls, linked, hooks, include_surface=False)
+
+
 def check_module(
     decls: list[Any], linked: Env | None = None, hooks: dict[str, Any] | None = None
+) -> list[Any]:
+    return _check_module_impl(decls, linked, hooks, include_surface=True)
+
+
+def _check_module_impl(
+    decls: list[Any],
+    linked: Env | None = None,
+    hooks: dict[str, Any] | None = None,
+    *,
+    include_surface: bool = True,
 ) -> list[Any]:
     out: list[Any] = []
     cur: dict[str, Any] = {"decl": None}  # the declaration being checked
@@ -175,21 +295,12 @@ def check_module(
             for x in m["body"]:
                 walk_member(x, depth, decl_name)
 
-    def is_bool_op(e: Any) -> bool:
-        return isinstance(e, dict) and e.get("e") == "bin" and e["op"] in ("&&", "||")
-
     def walk_expr(e: Any) -> None:
-        if isinstance(e, list):
-            for x in e:
-                walk_expr(x)
+        if not include_surface:
             return
-        if not isinstance(e, dict):
-            return
-        if e.get("e") == "bin" and e["op"] == "??" and (is_bool_op(e["l"]) or is_bool_op(e["r"])):
-            report("E4052", "`??` mixed with `&&`/`||` without parentheses")
-        for v in e.values():
-            if isinstance(v, (list, dict)):
-                walk_expr(v)
+        _walk_surface_expr(
+            e, lambda: report("E4052", "`??` mixed with `&&`/`||` without parentheses")
+        )
 
     # ---------- D30: context obligations ----------
     def ctx_uses(m: dict[str, Any]) -> dict[str, Any]:

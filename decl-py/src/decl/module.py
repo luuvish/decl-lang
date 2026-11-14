@@ -13,11 +13,135 @@ from .semantics import Env, Scope, sort_diags
 
 
 class Module:
+    """In-memory or file-backed linked Decl module."""
+
     __slots__ = ("decls", "env", "exports", "path")
 
     def __init__(self, path: str, decls: list[Any], env: Env):
         self.path, self.decls, self.env = path, decls, env
         self.exports: dict[str, Any] = {}
+
+
+def _init_module(id_str: str, decls: list[Any], report: Any) -> Module:
+    env = Env()
+    env.load(decls)
+    for n in env.duplicates:
+        report("E3001", f"duplicate name {n} in {id_str}")
+    return Module(id_str, decls, env)
+
+
+def _wire_module(mod: Module, targets: dict[str, Module], report: Any) -> None:
+    def taken(n: str) -> bool:
+        e = mod.env
+        return (
+            n in e.type_asts
+            or n in e.consts
+            or n in e.funcs
+            or n in e.diags
+            or n in e.inputs
+            or any(o["name"] == n for o in e.outputs)
+            or n in e.imports
+            or n in e.namespaces
+        )
+
+    for d in mod.decls:
+        if d["d"] == "import":
+            tm = targets.get(d["from"])
+            if tm is None:
+                continue
+            if d.get("ns") is not None:
+                if taken(d["ns"]):
+                    report(
+                        "E3006",
+                        f"import {d['ns']} collides with an existing binding in {mod.path}",
+                    )
+                    continue
+                mod.env.namespaces[d["ns"]] = {"env": tm.env, "exports": tm.exports}
+                continue
+            for it in d["names"]:
+                local = it.get("as") or it["name"]
+                ex = tm.exports.get(it["name"])
+                if ex is None:
+                    report("E3005", f"{tm.path} does not export {it['name']}")
+                    continue
+                if taken(local):
+                    report(
+                        "E3006",
+                        f"import {local} collides with an existing binding in {mod.path}",
+                    )
+                    continue
+                mod.env.imports[local] = ex
+        elif d["d"] == "re_export":
+            tm = targets.get(d["from"])
+            if tm is None:
+                continue
+            for it in d["names"]:
+                ex = tm.exports.get(it["name"])
+                if ex is None:
+                    report("E3005", f"{tm.path} does not export {it['name']}")
+                    continue
+                mod.exports[it.get("as") or it["name"]] = ex
+    for d in mod.decls:
+        name = d.get("name")
+        if not d.get("exported") or not isinstance(name, str):
+            continue
+        if d["d"] in ("unit", "dimension", "import", "re_export"):
+            continue
+        mod.exports[name] = {"env": mod.env, "name": name}
+
+
+def link_modules(units: list[dict[str, Any]], entry_id: str) -> dict[str, Any]:
+    """Pure in-memory linking of module units without filesystem I/O."""
+    diags: list[Any] = []
+
+    def report(code: str, message: str, loc: Any = None) -> None:
+        d: dict[str, Any] = {"severity": "error", "code": code, "message": message, "path": ""}
+        if loc is not None:
+            d["loc"] = loc
+        diags.append(d)
+
+    by_id: dict[str, list[Any]] = {}
+    for u in units:
+        uid = u["id"]
+        if uid in by_id:
+            report("E3001", f"duplicate module {uid}")
+        else:
+            by_id[uid] = u["decls"]
+
+    modules: dict[str, Module] = {}
+    order: list[Module] = []
+    visiting: list[str] = []
+
+    def visit(uid: str) -> Module | None:
+        if uid in modules:
+            return modules[uid]
+        if uid in visiting:
+            ci = visiting.index(uid)
+            report("E3007", "module import cycle: " + " -> ".join([*visiting[ci:], uid]))
+            return None
+        decls = by_id.get(uid)
+        if decls is None:
+            report("E3004", f"module not found: {uid}")
+            return None
+        mod = _init_module(uid, decls, report)
+        visiting.append(uid)
+        targets: dict[str, Module] = {}
+        for d in decls:
+            if d["d"] not in ("import", "re_export"):
+                continue
+            tm = visit(d["from"])
+            if tm is not None:
+                targets[d["from"]] = tm
+        visiting.pop()
+        modules[uid] = mod
+        _wire_module(mod, targets, report)
+        order.append(mod)
+        return mod
+
+    entry = visit(entry_id)
+    if entry is not None:
+        _link_universe(order, entry, report)
+    return {"modules": order, "entry": entry, "diags": diags}
 
 
 def load_modules(
@@ -78,11 +202,7 @@ def load_modules(
             )
             return None
         decls = parsed["decls"]
-        env = Env()
-        env.load(decls)
-        for n in env.duplicates:
-            report("E3001", f"duplicate name {n} in {abs_}")
-        mod = Module(abs_, decls, env)
+        mod = _init_module(abs_, decls, report)
         visiting.append(abs_)
         targets: dict[str, Any] = {}
         for d in decls:
@@ -96,62 +216,7 @@ def load_modules(
                 targets[d["from"]] = tm
         visiting.pop()
         modules[abs_] = mod
-
-        def taken(n: str) -> bool:
-            e = mod.env
-            return (
-                n in e.type_asts
-                or n in e.consts
-                or n in e.funcs
-                or n in e.diags
-                or n in e.inputs
-                or any(o["name"] == n for o in e.outputs)
-                or n in e.imports
-                or n in e.namespaces
-            )
-
-        for d in decls:
-            if d["d"] == "import":
-                tm = targets.get(d["from"])
-                if tm is None:
-                    continue
-                if d.get("ns") is not None:
-                    if taken(d["ns"]):
-                        report(
-                            "E3006", f"import {d['ns']} collides with an existing binding in {abs_}"
-                        )
-                        continue
-                    mod.env.namespaces[d["ns"]] = {"env": tm.env, "exports": tm.exports}
-                    continue
-                for it in d["names"]:
-                    local = it.get("as") or it["name"]
-                    ex = tm.exports.get(it["name"])
-                    if ex is None:
-                        report("E3005", f"{tm.path} does not export {it['name']}")
-                        continue
-                    if taken(local):
-                        report(
-                            "E3006", f"import {local} collides with an existing binding in {abs_}"
-                        )
-                        continue
-                    mod.env.imports[local] = ex
-            elif d["d"] == "re_export":
-                tm = targets.get(d["from"])
-                if tm is None:
-                    continue
-                for it in d["names"]:
-                    ex = tm.exports.get(it["name"])
-                    if ex is None:
-                        report("E3005", f"{tm.path} does not export {it['name']}")
-                        continue
-                    mod.exports[it.get("as") or it["name"]] = ex
-        for d in decls:
-            name = d.get("name")
-            if not d.get("exported") or not isinstance(name, str):
-                continue
-            if d["d"] in ("unit", "dimension", "import", "re_export"):
-                continue
-            mod.exports[name] = {"env": mod.env, "name": name}
+        _wire_module(mod, targets, report)
         order.append(mod)
         return mod
 

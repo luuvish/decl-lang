@@ -1,0 +1,60 @@
+export type Port = 1..65535
+
+export diagnostic self_link(host: string) {
+    severity = error
+    message = `self link on ${host}`
+}
+
+export type Service = {
+    host: string
+    port?: Port = 8080
+    replicas?: 1..64 = 2
+    weight?: float = 1.0
+
+    endpoint = `${host}:${port}`
+    inbound_count = std.array.count($referrers(Link, "target"))
+
+    assert scaled: replicas <= 16
+        else warn `replica count ${replicas} exceeds 16`
+}
+
+export type Link = {
+    source: ref<Service>
+    target: ref<Service>
+
+    assert different_services: source != target
+        else self_link(source.host)
+}
+
+export type Topology = {
+    services: Service[]
+    links: Link[]
+    big_id?: int = 9007199254740993
+    ratio?: float = 6.0
+}
+
+export input topology: Topology = {
+    services: [
+        { host: "api.internal", port: 8080, replicas: 2 }
+        { host: "db.internal", port: 5432, replicas: 1 }
+    ]
+    links: [
+        { source: services[0], target: services[1] }
+    ]
+}
+
+export type Summary = {
+    endpoints: string[]
+    inbound: int[]
+    weights: float[]
+    big_id: int
+    ratio: float
+}
+
+export output demo: Summary = {
+    endpoints: [s.endpoint for s in topology.services]
+    inbound: [s.inbound_count for s in topology.services]
+    weights: [s.weight for s in topology.services]
+    big_id: topology.big_id
+    ratio: topology.ratio
+}

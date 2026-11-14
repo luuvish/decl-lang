@@ -11,6 +11,8 @@ import { qevaluateUniverse, Unsupported } from './qengine/qeval.ts';
 import { strictQEngine, useQEngine } from './pipeline.ts';
 
 export type ExportEntry = { env: Env; name: string };
+/** In-memory module unit consumed by pure {@link linkModules}. */
+export type ModuleUnit = { id: string; decls: Decl[] };
 export type Module = {
   path: string;
   decls: Decl[];
@@ -23,6 +25,123 @@ export type PackageResolver = (
   spec: string,
   fromDir: string,
 ) => string | { code: string; message: string };
+
+function initModule(
+  id: string,
+  decls: Decl[],
+  report: (code: string, message: string, loc?: Loc) => void,
+): Module {
+  const env = new Env();
+  env.load(decls);
+  for (const n of env.duplicates) report('E3001', `duplicate name ${n} in ${id}`);
+  return { path: id, decls, env, exports: new Map() };
+}
+
+function wireModule(
+  mod: Module,
+  targets: Map<string, Module>,
+  report: (code: string, message: string, loc?: Loc) => void,
+): void {
+  const taken = (n: string) =>
+    mod.env.typeAsts.has(n) ||
+    mod.env.consts.has(n) ||
+    mod.env.funcs.has(n) ||
+    mod.env.diags.has(n) ||
+    mod.env.inputs.has(n) ||
+    mod.env.outputs.some((o) => o.name === n) ||
+    mod.env.imports.has(n) ||
+    mod.env.namespaces.has(n);
+
+  for (const d of mod.decls) {
+    if (d.d === 'import') {
+      const tm = targets.get(d.from);
+      if (!tm) continue;
+      if (d.ns !== undefined) {
+        if (taken(d.ns)) {
+          report('E3006', `import ${d.ns} collides with an existing binding in ${mod.path}`);
+          continue;
+        }
+        mod.env.namespaces.set(d.ns, { env: tm.env, exports: tm.exports });
+        continue;
+      }
+      for (const it of d.names!) {
+        const local = it.as ?? it.name;
+        const ex = tm.exports.get(it.name);
+        if (!ex) {
+          report('E3005', `${tm.path} does not export ${it.name}`);
+          continue;
+        }
+        if (taken(local)) {
+          report('E3006', `import ${local} collides with an existing binding in ${mod.path}`);
+          continue;
+        }
+        mod.env.imports.set(local, ex);
+      }
+    } else if (d.d === 're_export') {
+      const tm = targets.get(d.from);
+      if (!tm) continue;
+      for (const it of d.names) {
+        const ex = tm.exports.get(it.name);
+        if (!ex) {
+          report('E3005', `${tm.path} does not export ${it.name}`);
+          continue;
+        }
+        mod.exports.set(it.as ?? it.name, ex); // interface statement, not a scope statement (§8.4)
+      }
+    }
+  }
+  for (const d of mod.decls) {
+    if (!d.exported || !('name' in d) || typeof (d as any).name !== 'string') continue;
+    if (d.d === 'unit' || d.d === 'dimension') continue; // imports and re-exports have no name: skipped above
+    mod.exports.set((d as any).name, { env: mod.env, name: (d as any).name });
+  }
+}
+
+/** Pure in-memory linking of parsed/IR declaration units without filesystem I/O. */
+export function linkModules(units: ModuleUnit[], entryId: string): LoadResult {
+  const diags: Diag[] = [];
+  const report = (code: string, message: string, loc?: Loc) =>
+    diags.push({ severity: 'error', code, message, path: '', ...(loc ? { loc } : {}) });
+  const byId = new Map<string, ModuleUnit>();
+  for (const u of units) {
+    if (byId.has(u.id)) report('E3001', `duplicate module ${u.id}`);
+    else byId.set(u.id, u);
+  }
+  const modules = new Map<string, Module>();
+  const order: Module[] = [];
+  const visiting: string[] = [];
+
+  const visit = (id: string): Module | null => {
+    if (modules.has(id)) return modules.get(id)!;
+    const ci = visiting.indexOf(id);
+    if (ci >= 0) {
+      report('E3007', `module import cycle: ${[...visiting.slice(ci), id].join(' -> ')}`);
+      return null;
+    }
+    const unit = byId.get(id);
+    if (!unit) {
+      report('E3004', `module not found: ${id}`);
+      return null;
+    }
+    const mod = initModule(id, unit.decls, report);
+    visiting.push(id);
+    const targets = new Map<string, Module>();
+    for (const d of unit.decls) {
+      if (d.d !== 'import' && d.d !== 're_export') continue;
+      const tm = visit(d.from);
+      if (tm) targets.set(d.from, tm);
+    }
+    visiting.pop();
+    modules.set(id, mod);
+    wireModule(mod, targets, report);
+    order.push(mod);
+    return mod;
+  };
+
+  const entry = visit(entryId);
+  if (entry) linkUniverse(order, entry, report);
+  return { modules: order, entry, diags };
+}
 
 export function loadModules(
   entryPath: string,
@@ -77,10 +196,7 @@ export function loadModules(
       });
       return null;
     }
-    const env = new Env();
-    env.load(decls);
-    for (const n of env.duplicates) report('E3001', `duplicate name ${n} in ${abs}`);
-    const mod: Module = { path: abs, decls, env, exports: new Map() };
+    const mod = initModule(abs, decls, report);
     visiting.push(abs);
     const targets = new Map<string, Module>();
     for (const d of decls) {
@@ -92,60 +208,7 @@ export function loadModules(
     }
     visiting.pop();
     modules.set(abs, mod);
-
-    const taken = (n: string) =>
-      mod.env.typeAsts.has(n) ||
-      mod.env.consts.has(n) ||
-      mod.env.funcs.has(n) ||
-      mod.env.diags.has(n) ||
-      mod.env.inputs.has(n) ||
-      mod.env.outputs.some((o) => o.name === n) ||
-      mod.env.imports.has(n) ||
-      mod.env.namespaces.has(n);
-
-    for (const d of decls) {
-      if (d.d === 'import') {
-        const tm = targets.get(d.from);
-        if (!tm) continue;
-        if (d.ns !== undefined) {
-          if (taken(d.ns)) {
-            report('E3006', `import ${d.ns} collides with an existing binding in ${abs}`);
-            continue;
-          }
-          mod.env.namespaces.set(d.ns, { env: tm.env, exports: tm.exports });
-          continue;
-        }
-        for (const it of d.names!) {
-          const local = it.as ?? it.name;
-          const ex = tm.exports.get(it.name);
-          if (!ex) {
-            report('E3005', `${tm.path} does not export ${it.name}`);
-            continue;
-          }
-          if (taken(local)) {
-            report('E3006', `import ${local} collides with an existing binding in ${abs}`);
-            continue;
-          }
-          mod.env.imports.set(local, ex);
-        }
-      } else if (d.d === 're_export') {
-        const tm = targets.get(d.from);
-        if (!tm) continue;
-        for (const it of d.names) {
-          const ex = tm.exports.get(it.name);
-          if (!ex) {
-            report('E3005', `${tm.path} does not export ${it.name}`);
-            continue;
-          }
-          mod.exports.set(it.as ?? it.name, ex); // interface statement, not a scope statement (§8.4)
-        }
-      }
-    }
-    for (const d of decls) {
-      if (!d.exported || !('name' in d) || typeof (d as any).name !== 'string') continue;
-      if (d.d === 'unit' || d.d === 'dimension') continue; // imports and re-exports have no name: skipped above
-      mod.exports.set((d as any).name, { env: mod.env, name: (d as any).name });
-    }
+    wireModule(mod, targets, report);
     order.push(mod);
     return mod;
   };

@@ -11,9 +11,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// one in-memory module unit for pure {@link link_modules} linking
+pub struct ModuleUnit {
+    /// module identifier within a universe
+    pub id: String,
+    /// parsed or lowered declarations
+    pub decls: Vec<Decl>,
+}
+
 /// one module of a universe
 pub struct Module {
-    /// the module's absolute path
+    /// the module's absolute path (or module identifier for pure universes)
     pub path: PathBuf,
     /// its declarations
     pub decls: Vec<Decl>,
@@ -113,21 +121,8 @@ impl Loader {
             );
             return None;
         }
-        let env = Env::new();
-        env.load(&parsed.decls);
-        for n in env.duplicates.borrow().iter() {
-            self.diags.push(Diag::error(
-                format!("duplicate name {n} in {}", abs.display()),
-                String::new(),
-                Some("E3001"),
-            ));
-        }
-        let m = Rc::new(Module {
-            path: abs.clone(),
-            decls: parsed.decls,
-            env,
-            exports: Rc::new(RefCell::new(HashMap::new())),
-        });
+        let abs_disp = abs.display().to_string();
+        let m = init_module(&abs_disp, abs.clone(), parsed.decls, &mut self.diags);
         self.visiting.push(abs.clone());
         let mut targets: HashMap<String, Rc<Module>> = HashMap::new();
         let from_dir = abs.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -143,111 +138,8 @@ impl Loader {
             }
         }
         self.visiting.pop();
-        self.modules.insert(abs.clone(), m.clone());
-
-        let taken = |n: &str| {
-            let e = &m.env;
-            e.type_asts.borrow().contains_key(n)
-                || e.consts.borrow().contains_key(n)
-                || e.funcs.borrow().contains_key(n)
-                || e.diags.borrow().contains_key(n)
-                || e.inputs.borrow().contains_key(n)
-                || e.outputs.borrow().iter().any(|(o, _, _)| o == n)
-                || e.imports.borrow().contains_key(n)
-                || e.namespaces.borrow().contains_key(n)
-        };
-        for d in &m.decls {
-            match &d.body {
-                DeclBody::Import { from, names, ns } => {
-                    let Some(tm) = targets.get(from) else {
-                        continue;
-                    };
-                    if let Some(ns) = ns {
-                        if taken(ns) {
-                            self.report(
-                                "E3006",
-                                format!(
-                                    "import {ns} collides with an existing binding in {}",
-                                    abs.display()
-                                ),
-                            );
-                            continue;
-                        }
-                        m.env
-                            .namespaces
-                            .borrow_mut()
-                            .insert(ns.clone(), (tm.env.clone(), tm.exports.clone()));
-                        continue;
-                    }
-                    for it in names.iter().flatten() {
-                        let local = it.alias.clone().unwrap_or_else(|| it.name.clone());
-                        let ex = tm.exports.borrow().get(&it.name).cloned();
-                        let Some(ex) = ex else {
-                            self.report(
-                                "E3005",
-                                format!("{} does not export {}", tm.path.display(), it.name),
-                            );
-                            continue;
-                        };
-                        if taken(&local) {
-                            self.report(
-                                "E3006",
-                                format!(
-                                    "import {local} collides with an existing binding in {}",
-                                    abs.display()
-                                ),
-                            );
-                            continue;
-                        }
-                        m.env.imports.borrow_mut().insert(local, ex);
-                    }
-                }
-                DeclBody::ReExport { from, names } => {
-                    let Some(tm) = targets.get(from) else {
-                        continue;
-                    };
-                    for it in names {
-                        let ex = tm.exports.borrow().get(&it.name).cloned();
-                        match ex {
-                            Some(ex) => {
-                                m.exports.borrow_mut().insert(
-                                    it.alias.clone().unwrap_or_else(|| it.name.clone()),
-                                    ex,
-                                );
-                            }
-                            None => self.report(
-                                "E3005",
-                                format!("{} does not export {}", tm.path.display(), it.name),
-                            ),
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        for d in &m.decls {
-            if !d.exported {
-                continue;
-            }
-            if matches!(
-                d.body,
-                DeclBody::Unit { .. }
-                    | DeclBody::Dimension { .. }
-                    | DeclBody::Import { .. }
-                    | DeclBody::ReExport { .. }
-            ) {
-                continue;
-            }
-            if let Some(n) = d.name() {
-                m.exports.borrow_mut().insert(
-                    n.to_string(),
-                    Export {
-                        env: m.env.clone(),
-                        name: n.to_string(),
-                    },
-                );
-            }
-        }
+        self.modules.insert(abs, m.clone());
+        wire_module(&m, &abs_disp, &targets, &mut self.diags);
         self.order.push(m.clone());
         Some(m)
     }
@@ -265,6 +157,225 @@ fn normalize(p: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn init_module(
+    id_display: &str,
+    path: PathBuf,
+    decls: Vec<Decl>,
+    diags: &mut Vec<Diag>,
+) -> Rc<Module> {
+    let env = Env::new();
+    env.load(&decls);
+    for n in env.duplicates.borrow().iter() {
+        diags.push(Diag::error(
+            format!("duplicate name {n} in {id_display}"),
+            String::new(),
+            Some("E3001"),
+        ));
+    }
+    Rc::new(Module {
+        path,
+        decls,
+        env,
+        exports: Rc::new(RefCell::new(HashMap::new())),
+    })
+}
+
+fn wire_module(
+    m: &Rc<Module>,
+    id_display: &str,
+    targets: &HashMap<String, Rc<Module>>,
+    diags: &mut Vec<Diag>,
+) {
+    let taken = |n: &str| -> bool {
+        m.env.type_asts.borrow().contains_key(n)
+            || m.env.consts.borrow().contains_key(n)
+            || m.env.funcs.borrow().contains_key(n)
+            || m.env.diags.borrow().contains_key(n)
+            || m.env.inputs.borrow().contains_key(n)
+            || m.env.outputs.borrow().iter().any(|(o, _, _)| o == n)
+            || m.env.imports.borrow().contains_key(n)
+            || m.env.namespaces.borrow().contains_key(n)
+    };
+    for d in &m.decls {
+        match &d.body {
+            DeclBody::Import { from, names, ns } => {
+                let Some(tm) = targets.get(from) else {
+                    continue;
+                };
+                if let Some(ns) = ns {
+                    if taken(ns) {
+                        diags.push(Diag::error(
+                            format!(
+                                "import {ns} collides with an existing binding in {id_display}"
+                            ),
+                            String::new(),
+                            Some("E3006"),
+                        ));
+                        continue;
+                    }
+                    m.env
+                        .namespaces
+                        .borrow_mut()
+                        .insert(ns.clone(), (tm.env.clone(), tm.exports.clone()));
+                    continue;
+                }
+                for it in names.iter().flatten() {
+                    let local = it.alias.clone().unwrap_or_else(|| it.name.clone());
+                    let ex = tm.exports.borrow().get(&it.name).cloned();
+                    let Some(ex) = ex else {
+                        diags.push(Diag::error(
+                            format!("{} does not export {}", tm.path.display(), it.name),
+                            String::new(),
+                            Some("E3005"),
+                        ));
+                        continue;
+                    };
+                    if taken(&local) {
+                        diags.push(Diag::error(
+                            format!(
+                                "import {local} collides with an existing binding in {id_display}"
+                            ),
+                            String::new(),
+                            Some("E3006"),
+                        ));
+                        continue;
+                    }
+                    m.env.imports.borrow_mut().insert(local, ex);
+                }
+            }
+            DeclBody::ReExport { from, names } => {
+                let Some(tm) = targets.get(from) else {
+                    continue;
+                };
+                for it in names {
+                    let ex = tm.exports.borrow().get(&it.name).cloned();
+                    match ex {
+                        Some(ex) => {
+                            m.exports
+                                .borrow_mut()
+                                .insert(it.alias.clone().unwrap_or_else(|| it.name.clone()), ex);
+                        }
+                        None => diags.push(Diag::error(
+                            format!("{} does not export {}", tm.path.display(), it.name),
+                            String::new(),
+                            Some("E3005"),
+                        )),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for d in &m.decls {
+        if !d.exported {
+            continue;
+        }
+        if matches!(
+            d.body,
+            DeclBody::Unit { .. }
+                | DeclBody::Dimension { .. }
+                | DeclBody::Import { .. }
+                | DeclBody::ReExport { .. }
+        ) {
+            continue;
+        }
+        if let Some(n) = d.name() {
+            m.exports.borrow_mut().insert(
+                n.to_string(),
+                Export {
+                    env: m.env.clone(),
+                    name: n.to_string(),
+                },
+            );
+        }
+    }
+}
+
+struct PureLinker<'a> {
+    by_id: HashMap<String, &'a ModuleUnit>,
+    modules: HashMap<String, Rc<Module>>,
+    order: Vec<Rc<Module>>,
+    visiting: Vec<String>,
+    diags: Vec<Diag>,
+}
+
+impl<'a> PureLinker<'a> {
+    fn visit(&mut self, id: &str) -> Option<Rc<Module>> {
+        if let Some(m) = self.modules.get(id) {
+            return Some(m.clone());
+        }
+        if let Some(ci) = self.visiting.iter().position(|p| p == id) {
+            let cycle: Vec<&str> = self.visiting[ci..]
+                .iter()
+                .map(|s| s.as_str())
+                .chain(std::iter::once(id))
+                .collect();
+            self.diags.push(Diag::error(
+                format!("module import cycle: {}", cycle.join(" -> ")),
+                String::new(),
+                Some("E3007"),
+            ));
+            return None;
+        }
+        let Some(unit) = self.by_id.get(id).copied() else {
+            self.diags.push(Diag::error(
+                format!("module not found: {id}"),
+                String::new(),
+                Some("E3004"),
+            ));
+            return None;
+        };
+        let m = init_module(id, PathBuf::from(id), unit.decls.clone(), &mut self.diags);
+        self.visiting.push(id.to_string());
+        let mut targets: HashMap<String, Rc<Module>> = HashMap::new();
+        for d in &m.decls {
+            let from = match &d.body {
+                DeclBody::Import { from, .. } | DeclBody::ReExport { from, .. } => from.clone(),
+                _ => continue,
+            };
+            if let Some(tm) = self.visit(&from) {
+                targets.insert(from, tm);
+            }
+        }
+        self.visiting.pop();
+        self.modules.insert(id.to_string(), m.clone());
+        wire_module(&m, id, &targets, &mut self.diags);
+        self.order.push(m.clone());
+        Some(m)
+    }
+}
+
+/// Pure in-memory linking of module units without filesystem I/O.
+pub fn link_modules(units: &[ModuleUnit], entry_id: &str) -> LoadResult {
+    let mut by_id = HashMap::new();
+    let mut diags = Vec::new();
+    for u in units {
+        if by_id.insert(u.id.clone(), u).is_some() {
+            diags.push(Diag::error(
+                format!("duplicate module {}", u.id),
+                String::new(),
+                Some("E3001"),
+            ));
+        }
+    }
+    let mut linker = PureLinker {
+        by_id,
+        modules: HashMap::new(),
+        order: Vec::new(),
+        visiting: Vec::new(),
+        diags,
+    };
+    let entry = linker.visit(entry_id);
+    if let Some(e) = &entry {
+        link_universe(&linker.order, e, &mut linker.diags);
+    }
+    LoadResult {
+        modules: linker.order,
+        entry,
+        diags: linker.diags,
+    }
 }
 
 /// `resolver` maps package specifiers to paths (packages, §8.6);

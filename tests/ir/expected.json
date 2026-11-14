@@ -1,0 +1,330 @@
+[
+  {
+    "name": "ir_roundtrip_service_graph",
+    "ok": true,
+    "portable": true,
+    "roundtrip_idempotent": true,
+    "builder_ir_matches": true
+  },
+  {
+    "name": "eval_default_equivalence",
+    "ok": true,
+    "portable": true,
+    "builder_matches": true,
+    "demo_json": "{\"endpoints\":[\"api.internal:8080\",\"db.internal:5432\"],\"inbound\":[0,1],\"weights\":[1.0,1.0],\"big_id\":9007199254740993,\"ratio\":6.0}"
+  },
+  {
+    "name": "validate_valid_input",
+    "ok": true,
+    "portable": true,
+    "builder_diags_match": true,
+    "diagnostics": []
+  },
+  {
+    "name": "validate_self_link_error",
+    "ok": false,
+    "portable": true,
+    "builder_diags_match": true,
+    "diagnostics": [
+      {
+        "file": "tests/ir/service_graph.decl",
+        "code": "E6001",
+        "id": "Link.different_services",
+        "severity": "error",
+        "message": "self link on api.internal",
+        "path": "topology.links[0]"
+      }
+    ]
+  },
+  {
+    "name": "validate_replica_warning",
+    "ok": true,
+    "portable": true,
+    "builder_diags_match": true,
+    "diagnostics": [
+      {
+        "file": "tests/ir/service_graph.decl",
+        "code": "W6001",
+        "id": "Service.scaled",
+        "severity": "warn",
+        "message": "replica count 24 exceeds 16",
+        "path": "topology.services[0]"
+      }
+    ]
+  },
+  {
+    "name": "lossless_float_and_int_value_input",
+    "ok": true,
+    "portable": true,
+    "matches_outputs_json": true,
+    "demo_json": "{\"endpoints\":[\"api.internal:8080\"],\"inbound\":[0],\"weights\":[6.0],\"big_id\":9007199254740993,\"ratio\":6.0}"
+  },
+  {
+    "name": "programmatic_nullish_bool_no_e4052",
+    "ok": true,
+    "portable": true,
+    "compile_diagnostics": [],
+    "default_allowed_json": "true",
+    "override_allowed_json": "false"
+  },
+  {
+    "name": "multi_module_universe_ir",
+    "ok": true,
+    "portable": true,
+    "entry": "main.decl",
+    "module_ids": [
+      "schemas.decl",
+      "deployment.decl",
+      "main.decl"
+    ],
+    "roundtrip_idempotent": true,
+    "prod_json": "{\"env\":\"prod\",\"topology\":{\"services\":[{\"name\":\"gateway\",\"protocol\":\"http\",\"port\":8080,\"public\":true,\"replicas\":3,\"resources\":{\"cpu_millis\":500,\"memory\":{\"value\":2147483648.0,\"unit\":\"bit\"}},\"health\":{\"path\":\"/healthz\",\"interval\":{\"value\":10.0,\"unit\":\"s\"},\"timeout\":{\"value\":2.0,\"unit\":\"s\"}},\"endpoint\":\"gateway:8080\",\"inbound\":[],\"inbound_count\":0},{\"name\":\"auth\",\"protocol\":\"grpc\",\"port\":9001,\"resources\":{\"cpu_millis\":1000,\"memory\":{\"value\":2147483648.0,\"unit\":\"bit\"}},\"replicas\":2,\"public\":false,\"health\":{\"path\":\"/healthz\",\"interval\":{\"value\":10.0,\"unit\":\"s\"},\"timeout\":{\"value\":2.0,\"unit\":\"s\"}},\"endpoint\":\"auth:9001\",\"inbound\":[\"$.topology.links[0]\"],\"inbound_count\":1},{\"name\":\"billing\",\"protocol\":\"grpc\",\"port\":9002,\"resources\":{\"memory\":{\"value\":4294967296.0,\"unit\":\"bit\"},\"cpu_millis\":500},\"replicas\":2,\"public\":false,\"health\":{\"path\":\"/healthz\",\"interval\":{\"value\":10.0,\"unit\":\"s\"},\"timeout\":{\"value\":2.0,\"unit\":\"s\"}},\"endpoint\":\"billing:9002\",\"inbound\":[\"$.topology.links[1]\"],\"inbound_count\":1},{\"name\":\"ledger\",\"protocol\":\"tcp\",\"port\":5432,\"resources\":{\"cpu_millis\":2000,\"memory\":{\"value\":8589934592.0,\"unit\":\"bit\"}},\"replicas\":2,\"public\":false,\"health\":{\"path\":\"/healthz\",\"interval\":{\"value\":10.0,\"unit\":\"s\"},\"timeout\":{\"value\":2.0,\"unit\":\"s\"}},\"endpoint\":\"ledger:5432\",\"inbound\":[\"$.topology.links[2]\",\"$.topology.links[3]\"],\"inbound_count\":2}],\"links\":[{\"source\":\"$.topology.services[0]\",\"target\":\"$.topology.services[1]\",\"weight\":1},{\"source\":\"$.topology.services[0]\",\"target\":\"$.topology.services[2]\",\"weight\":3},{\"source\":\"$.topology.services[2]\",\"target\":\"$.topology.services[3]\",\"weight\":5},{\"source\":\"$.topology.services[1]\",\"target\":\"$.topology.services[3]\",\"weight\":1}],\"service_count\":4,\"total_replicas\":9},\"public_count\":1,\"capacity_millis\":8500}"
+  },
+  {
+    "name": "inspect_service_graph",
+    "ok": true,
+    "summary": {
+      "ir_version": "1.0",
+      "entry": "tests/ir/service_graph.decl",
+      "portable": true,
+      "modules": [
+        {
+          "id": "tests/ir/service_graph.decl",
+          "types": [
+            {
+              "name": "Port",
+              "exported": true,
+              "params": [],
+              "kind": "range",
+              "open": false,
+              "members": [],
+              "refs": [],
+              "referrers": [],
+              "constraints": []
+            },
+            {
+              "name": "Service",
+              "exported": true,
+              "params": [],
+              "kind": "record",
+              "open": false,
+              "members": [
+                {
+                  "name": "host",
+                  "kind": "required",
+                  "has_type": true
+                },
+                {
+                  "name": "port",
+                  "kind": "defaulted",
+                  "has_type": true
+                },
+                {
+                  "name": "replicas",
+                  "kind": "defaulted",
+                  "has_type": true
+                },
+                {
+                  "name": "weight",
+                  "kind": "defaulted",
+                  "has_type": true
+                },
+                {
+                  "name": "endpoint",
+                  "kind": "derived",
+                  "has_type": false
+                },
+                {
+                  "name": "inbound_count",
+                  "kind": "derived",
+                  "has_type": false
+                }
+              ],
+              "refs": [],
+              "referrers": [
+                {
+                  "in_member": "inbound_count",
+                  "source_type": "Link",
+                  "source_member": "target"
+                }
+              ],
+              "constraints": [
+                {
+                  "name": "scaled",
+                  "severity": "warn"
+                }
+              ]
+            },
+            {
+              "name": "Link",
+              "exported": true,
+              "params": [],
+              "kind": "record",
+              "open": false,
+              "members": [
+                {
+                  "name": "source",
+                  "kind": "required",
+                  "has_type": true
+                },
+                {
+                  "name": "target",
+                  "kind": "required",
+                  "has_type": true
+                }
+              ],
+              "refs": [
+                {
+                  "member": "source",
+                  "target": "Service"
+                },
+                {
+                  "member": "target",
+                  "target": "Service"
+                }
+              ],
+              "referrers": [],
+              "constraints": [
+                {
+                  "name": "different_services",
+                  "severity": "error"
+                }
+              ]
+            },
+            {
+              "name": "Topology",
+              "exported": true,
+              "params": [],
+              "kind": "record",
+              "open": false,
+              "members": [
+                {
+                  "name": "services",
+                  "kind": "required",
+                  "has_type": true
+                },
+                {
+                  "name": "links",
+                  "kind": "required",
+                  "has_type": true
+                },
+                {
+                  "name": "big_id",
+                  "kind": "defaulted",
+                  "has_type": true
+                },
+                {
+                  "name": "ratio",
+                  "kind": "defaulted",
+                  "has_type": true
+                }
+              ],
+              "refs": [],
+              "referrers": [],
+              "constraints": []
+            },
+            {
+              "name": "Summary",
+              "exported": true,
+              "params": [],
+              "kind": "record",
+              "open": false,
+              "members": [
+                {
+                  "name": "endpoints",
+                  "kind": "required",
+                  "has_type": true
+                },
+                {
+                  "name": "inbound",
+                  "kind": "required",
+                  "has_type": true
+                },
+                {
+                  "name": "weights",
+                  "kind": "required",
+                  "has_type": true
+                },
+                {
+                  "name": "big_id",
+                  "kind": "required",
+                  "has_type": true
+                },
+                {
+                  "name": "ratio",
+                  "kind": "required",
+                  "has_type": true
+                }
+              ],
+              "refs": [],
+              "referrers": [],
+              "constraints": []
+            }
+          ],
+          "inputs": [
+            {
+              "name": "topology",
+              "exported": true,
+              "has_fallback": true
+            }
+          ],
+          "outputs": [
+            {
+              "name": "demo",
+              "exported": true
+            }
+          ],
+          "diagnostics": [
+            {
+              "name": "self_link",
+              "severity": "error",
+              "exported": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "fail_closed_unknown_version",
+    "ok": false,
+    "diagnostics": [
+      {
+        "file": "<ir>",
+        "code": "E1002",
+        "severity": "error",
+        "message": "unsupported IR version \"2.0\" (expected \"1.0\")",
+        "path": "$.ir_version"
+      }
+    ]
+  },
+  {
+    "name": "fail_closed_nan_float",
+    "ok": false,
+    "diagnostics": [
+      {
+        "file": "<ir>",
+        "code": "E1001",
+        "severity": "error",
+        "message": "invalid canonical float scalar: NaN",
+        "path": "$.modules[0].declarations[0].expr.value.v"
+      }
+    ]
+  },
+  {
+    "name": "fail_closed_unpermitted_extension",
+    "ok": false,
+    "portable": false,
+    "permitted_ok": true,
+    "permitted_portable": false,
+    "diagnostics": [
+      {
+        "file": "m",
+        "code": "E1003",
+        "severity": "error",
+        "message": "non-portable extension \"host.db\" is not permitted in portable compilation mode",
+        "path": "$.extensions"
+      }
+    ]
+  }
+]

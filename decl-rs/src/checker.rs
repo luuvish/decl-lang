@@ -152,6 +152,152 @@ fn binding(cx: &Ctx) -> Ctx {
     c
 }
 
+fn is_bool_op(e: &Expr) -> bool {
+    matches!(e, Expr::Bin { op, .. } if op == "&&" || op == "||")
+}
+
+fn walk_surface_expr(e: &Rc<Expr>, on_err: &mut dyn FnMut()) {
+    walk_expr_tree(e, true, &mut |x| {
+        if let Expr::Bin { op, l, r } = &**x {
+            if op == "??" && (is_bool_op(l) || is_bool_op(r)) {
+                on_err();
+            }
+        }
+    });
+}
+
+fn walk_member_surface(m: &MemberAst, on_err: &mut dyn FnMut()) {
+    match m {
+        MemberAst::Value { ty, dflt, .. } => {
+            walk_type_surface(ty, on_err);
+            if let Some(d) = dflt {
+                walk_surface_expr(d, on_err);
+            }
+        }
+        MemberAst::Derived { ty, expr, .. } => {
+            if let Some(t) = ty {
+                walk_type_surface(t, on_err);
+            }
+            walk_surface_expr(expr, on_err);
+        }
+        MemberAst::Context { ty, .. } => walk_type_surface(ty, on_err),
+        MemberAst::Assert { cond, .. } => walk_surface_expr(cond, on_err),
+        MemberAst::When { cond, body, .. } => {
+            walk_surface_expr(cond, on_err);
+            for b in body {
+                walk_member_surface(b, on_err);
+            }
+        }
+    }
+}
+
+fn walk_type_surface(t: &TypeAst, on_err: &mut dyn FnMut()) {
+    match t {
+        TypeAst::Record { members, .. } => {
+            for m in members {
+                walk_member_surface(m, on_err);
+            }
+        }
+        TypeAst::Map { key, val, .. } => {
+            walk_type_surface(key, on_err);
+            walk_type_surface(val, on_err);
+        }
+        TypeAst::Array { elem, .. } => walk_type_surface(elem, on_err),
+        TypeAst::Union { arms, .. } | TypeAst::Isect { arms, .. } => {
+            for a in arms {
+                walk_type_surface(a, on_err);
+            }
+        }
+        TypeAst::Func { params, ret, .. } => {
+            for p in params {
+                walk_type_surface(p, on_err);
+            }
+            walk_type_surface(ret, on_err);
+        }
+        TypeAst::Named {
+            args, preds, ext, ..
+        } => {
+            for a in args {
+                walk_type_surface(a, on_err);
+            }
+            if let Some(x) = ext {
+                walk_type_surface(x, on_err);
+            }
+            for p in preds.iter().flatten() {
+                walk_surface_expr(p, on_err);
+            }
+        }
+        TypeAst::Range { .. }
+        | TypeAst::Prim { .. }
+        | TypeAst::Lit { .. }
+        | TypeAst::Pattern { .. } => {}
+    }
+}
+
+/// Surface-syntax checks run on parsed ASTs before IR lowering (`E4052`).
+pub fn check_surface(decls: &[Decl]) -> Vec<Diag> {
+    let mut out = Vec::new();
+    for d in decls {
+        let loc = d.loc;
+        let mut on_err = || {
+            let mut diag = Diag::error(
+                "`??` mixed with `&&`/`||` without parentheses",
+                String::new(),
+                Some("E4052"),
+            );
+            diag.loc = loc;
+            out.push(diag);
+        };
+        match &d.body {
+            DeclBody::Type { ty, .. } => walk_type_surface(ty, &mut on_err),
+            DeclBody::Const { ty, expr, .. } => {
+                if let Some(t) = ty {
+                    walk_type_surface(t, &mut on_err);
+                }
+                walk_surface_expr(expr, &mut on_err);
+            }
+            DeclBody::Func {
+                params, ret, body, ..
+            } => {
+                for p in params {
+                    if let Some(t) = &p.ty {
+                        walk_type_surface(t, &mut on_err);
+                    }
+                }
+                if let Some(r) = ret {
+                    walk_type_surface(r, &mut on_err);
+                }
+                walk_surface_expr(body, &mut on_err);
+            }
+            DeclBody::Output { ty, expr, .. } => {
+                walk_type_surface(ty, &mut on_err);
+                walk_surface_expr(expr, &mut on_err);
+            }
+            DeclBody::Input { ty, fallback, .. } => {
+                walk_type_surface(ty, &mut on_err);
+                if let Some(f) = fallback {
+                    walk_surface_expr(f, &mut on_err);
+                }
+            }
+            DeclBody::Diagnostic { .. }
+            | DeclBody::Dimension { .. }
+            | DeclBody::Unit { .. }
+            | DeclBody::Import { .. }
+            | DeclBody::ReExport { .. } => {}
+        }
+    }
+    out
+}
+
+/// The static checks of a module without surface-syntax-only rules (`E4052`).
+pub fn check_semantic_module(
+    decls: &[Decl],
+    linked: Option<Rc<Env>>,
+    hooks: Option<&CheckHooks>,
+) -> Vec<Diag> {
+    check_module_impl(decls, linked, hooks, false)
+}
+
 /// The static checks of a module (§3, §4, §6, §9.7): its declarations, in the
 /// environment of a linked universe when one is given, with the hooks recording
 /// types and resolutions for a client. Returns every finding in the order the
@@ -160,6 +306,15 @@ pub fn check_module(
     decls: &[Decl],
     linked: Option<Rc<Env>>,
     hooks: Option<&CheckHooks>,
+) -> Vec<Diag> {
+    check_module_impl(decls, linked, hooks, true)
+}
+
+fn check_module_impl(
+    decls: &[Decl],
+    linked: Option<Rc<Env>>,
+    hooks: Option<&CheckHooks>,
+    include_surface: bool,
 ) -> Vec<Diag> {
     let out: Rc<RefCell<Vec<Diag>>> = Rc::new(RefCell::new(vec![]));
     // reports are anchored to the expression under inference (the context's
@@ -235,17 +390,15 @@ pub fn check_module(
     };
 
     // ---------- AST-level walks ----------
-    let is_bool_op = |e: &Expr| matches!(e, Expr::Bin { op, .. } if op == "&&" || op == "||");
     let walk_expr = |e: &Rc<Expr>| {
-        walk_expr_tree(e, true, &mut |x| {
-            if let Expr::Bin { op, l, r } = &**x {
-                if op == "??" && (is_bool_op(l) || is_bool_op(r)) {
-                    rep(
-                        "E4052",
-                        "`??` mixed with `&&`/`||` without parentheses".into(),
-                    );
-                }
-            }
+        if !include_surface {
+            return;
+        }
+        walk_surface_expr(e, &mut || {
+            rep(
+                "E4052",
+                "`??` mixed with `&&`/`||` without parentheses".into(),
+            );
         });
     };
 

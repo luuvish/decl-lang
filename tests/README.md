@@ -18,6 +18,7 @@ alone (a library API's shape, a package's packaging).
 | `fmt/` | the formatter's canonical-form cases ([README](fmt/README.md)) | the three formatter suites, which then check idempotence and AST preservation over the corpora; the harness |
 | `cli/` | the command line case by case, with the outcome recorded from the reference ([README](cli/README.md)) | `decl-ts/tests/cli_test.ts`, `decl-rs/tests/cli_test.rs`, `decl-py/tests/cli_test.py`; the harness |
 | `api/` | the library API's cases and the reviewed answers ([README](api/README.md)): `evaluate`, `check`, `validate`, `format_source` in one vocabulary | one driver per language (`decl-ts/scripts/api-corpus.ts`, `decl-rs/examples/api_corpus.rs`, `decl-py/scripts/api_corpus.py`), each suite against `expected.json`; the harness runs the three |
+| `ir/` | the portable semantic IR (`decl-ir/v1`) and syntax-free core model cases and reviewed answers ([README](ir/README.md)): `.decl` vs builder equivalence, round-trip wire serialization, lossless `CoreValue` inputs, `E4052` surface separation, multi-module universe compilation, `inspect`, and fail-closed validation | one driver per language (`decl-ts/scripts/ir-corpus.ts`, `decl-rs/examples/ir_corpus.rs`, `decl-py/scripts/ir_corpus.py`), each suite against `expected.json`; the harness runs the three |
 | `lsp/` | language-server sessions by capability, with their transcripts ([README](lsp/README.md)) | one replay driver per language (`decl-ts/tests/lsp_test.ts` and `lsp-core.ts` over the in-memory host, `decl-rs/tests/lsp_test.rs`, `tests/lsp/replay.py` for Python and the harness); the harness replays every session over the three servers |
 | `render/` | the renderer's data ([README](render/README.md)): `cases.json` (templates, `@render`, fan-out — the recorded outcome, in the shape of `cli/`), `formats.json` (a golden's YAML and indented JSON forms), `inputs/` (the YAML twin of every bound document), `invalid/` (documents the reader refuses, with their messages) | `decl-ts/tests/render_test.ts`, `decl-rs/tests/render_test.rs`, `decl-py/tests/render_test.py`; the harness's `yaml-input`, `format`, and `render` sections |
 | `internal/` | `checks.json`: the internal checks — invariants no tool surface observes, and one check per module boundary ([README](internal/README.md)); `coverage.py` holds the three suites to the list | `decl-ts/tests/internal/`, `decl-rs/tests/internal/`, `decl-py/tests/internal/`, one file per source module; the harness's last section |
@@ -35,6 +36,7 @@ every language, under each implementation's `tests/`, named
 | `cli/` | `cli_test.ts` | `cli_test.rs` | `cli_test.py` |
 | `fmt/` | `fmt_test.ts` | `fmt_test.rs` | `fmt_test.py` |
 | `golden/` | `golden_test.ts` | `golden_test.rs` | `golden_test.py` |
+| `ir/` | `ir_test.ts` | `ir_test.rs` (driver: `../examples/ir_corpus.rs`) | `ir_test.py` (driver: `../scripts/ir_corpus.py`) |
 | `lsp/` | `lsp_test.ts`, `lsp_core_test.ts` | `lsp_test.rs` | `lsp_test.py` (driver: `../../tests/lsp/replay.py`) |
 | `packages/` | `packages_test.ts` | `packages_test.rs` | `packages_test.py` |
 | `render/` | `render_test.ts` | `render_test.rs` | `render_test.py` |

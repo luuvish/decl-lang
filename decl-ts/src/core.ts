@@ -14,7 +14,7 @@
 export { initParser, parseSource, getLanguage } from './parse.ts';
 export type { ParseResult, ParserOptions } from './parse.ts';
 /** The static checks of a module (§3, §4, §6, §9.7); the hooks record types and resolutions for a client. */
-export { checkModule } from './checker.ts';
+export { checkModule, checkSemanticModule, checkSurface } from './checker.ts';
 /** One module end to end: `runPipeline` over declarations, `evaluateSource` over text with a source-level report. */
 export { runPipeline, evaluateSource } from './pipeline.ts';
 export type { Pipeline, Report } from './pipeline.ts';
@@ -42,9 +42,9 @@ export {
   sha256Hex,
 } from './host.ts';
 export type { Host } from './host.ts';
-/** Modules and the universe (§8): load an entry's graph, evaluate every root of every module. */
-export { loadModules, runUniverse } from './module.ts';
-export type { Module, LoadResult, PackageResolver } from './module.ts';
+/** Modules and the universe (§8): load an entry's graph, link in-memory units, evaluate every root of every module. */
+export { loadModules, linkModules, runUniverse } from './module.ts';
+export type { Module, ModuleUnit, LoadResult, PackageResolver } from './module.ts';
 /** Packages (§8.6–8.7): the manifest, the closed set of dependencies, the content hash, the lock file. */
 export {
   openPackageUniverse,
@@ -60,3 +60,7 @@ export type { Op, BindSource, Document, Run, RootInfo } from './session.ts';
 /** The language server's core over any transport: `connect` feeds it messages, `Io` is what it needs of the transport; `diagnosticsFor` is its diagnostics of one document, anchored to source ranges. */
 export { connect as connectLanguageServer, diagnosticsFor } from './lsp-core.ts';
 export type { Io as LanguageServerIo } from './lsp-core.ts';
+/** Portable Semantic IR (`decl-ir/v1`): AST/universe lowering, validation, canonical JSON serialization. */
+export * from './ir.ts';
+/** Programmatic model builders, lossless `CoreValue` / `CoreInput`, compilation, validation, evaluation, and inspection. */
+export * from './core-model.ts';

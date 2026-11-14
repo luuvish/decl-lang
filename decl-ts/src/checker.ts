@@ -32,7 +32,132 @@ export type CheckHooks = {
   resolveHook?: (e: Expr, target: Target | null) => void;
 };
 
+function isBoolOp(e: unknown): boolean {
+  return (
+    !!e &&
+    typeof e === 'object' &&
+    (e as Expr).e === 'bin' &&
+    ((e as any).op === '&&' || (e as any).op === '||')
+  );
+}
+
+function walkSurfaceExpr(e: unknown, onErr: () => void): void {
+  if (!e || typeof e !== 'object') return;
+  const ex = e as Record<string, unknown>;
+  if (ex.e === 'bin' && ex.op === '??' && (isBoolOp(ex.l) || isBoolOp(ex.r))) onErr();
+  for (const v of Object.values(ex)) {
+    if (Array.isArray(v)) v.forEach((x) => walkSurfaceExpr(x, onErr));
+    else if (v && typeof v === 'object') walkSurfaceExpr(v, onErr);
+  }
+}
+
+function walkMemberSurface(m: MemberAst, onErr: () => void): void {
+  switch (m.m) {
+    case 'value':
+      walkTypeSurface(m.type, onErr);
+      if (m.dflt) walkSurfaceExpr(m.dflt, onErr);
+      break;
+    case 'derived':
+      walkTypeSurface(m.type, onErr);
+      walkSurfaceExpr(m.expr, onErr);
+      break;
+    case 'context':
+      walkTypeSurface(m.type, onErr);
+      break;
+    case 'assert':
+      walkSurfaceExpr(m.cond, onErr);
+      break;
+    case 'when':
+      walkSurfaceExpr(m.cond, onErr);
+      m.body.forEach((x) => walkMemberSurface(x, onErr));
+      break;
+  }
+}
+
+function walkTypeSurface(t: TypeAst | undefined, onErr: () => void): void {
+  if (!t) return;
+  switch (t.k) {
+    case 'record':
+      t.members.forEach((m) => walkMemberSurface(m, onErr));
+      break;
+    case 'map':
+      walkTypeSurface(t.key, onErr);
+      walkTypeSurface(t.val, onErr);
+      break;
+    case 'array':
+      walkTypeSurface(t.elem, onErr);
+      break;
+    case 'union':
+    case 'isect':
+      t.arms.forEach((a) => walkTypeSurface(a, onErr));
+      break;
+    case 'func':
+      t.params.forEach((p) => walkTypeSurface(p, onErr));
+      walkTypeSurface(t.ret, onErr);
+      break;
+    case 'named':
+      t.args.forEach((a) => walkTypeSurface(a, onErr));
+      if (t.ext) walkTypeSurface(t.ext, onErr);
+      t.preds?.forEach((p) => walkSurfaceExpr(p, onErr));
+      break;
+  }
+}
+
+/** Surface-syntax checks run on parsed ASTs before IR lowering (`E4052`). */
+export function checkSurface(decls: Decl[]): Diag[] {
+  const out: Diag[] = [];
+  for (const d of decls) {
+    const onErr = () =>
+      out.push(
+        d.loc
+          ? {
+              code: 'E4052',
+              message: '`??` mixed with `&&`/`||` without parentheses',
+              severity: 'error',
+              path: '',
+              loc: d.loc,
+            }
+          : {
+              code: 'E4052',
+              message: '`??` mixed with `&&`/`||` without parentheses',
+              severity: 'error',
+              path: '',
+            },
+      );
+    if (d.d === 'type') walkTypeSurface(d.type, onErr);
+    else if (d.d === 'const') {
+      walkTypeSurface(d.type, onErr);
+      walkSurfaceExpr(d.expr, onErr);
+    } else if (d.d === 'func') {
+      d.params.forEach((p) => walkTypeSurface(p.type, onErr));
+      walkTypeSurface(d.ret, onErr);
+      walkSurfaceExpr(d.body, onErr);
+    } else if (d.d === 'output') {
+      walkTypeSurface(d.type, onErr);
+      walkSurfaceExpr(d.expr, onErr);
+    } else if (d.d === 'input') {
+      walkTypeSurface(d.type, onErr);
+      if (d.fallback) walkSurfaceExpr(d.fallback, onErr);
+    }
+  }
+  return out;
+}
+
+/** Semantic check pass without surface-syntax-only rules (`E4052`). */
+export function checkSemanticModule(decls: Decl[], linked?: Env, hooks?: CheckHooks): Diag[] {
+  return checkModuleImpl(decls, linked, hooks, false);
+}
+
 export function checkModule(decls: Decl[], linked?: Env, hooks?: CheckHooks): Diag[] {
+  return checkModuleImpl(decls, linked, hooks, true);
+}
+
+function checkModuleImpl(
+  decls: Decl[],
+  linked: Env | undefined,
+  hooks: CheckHooks | undefined,
+  includeSurface: boolean,
+): Diag[] {
   const out: Diag[] = [];
   let curDecl: Decl | undefined; // the declaration being checked
   const cx0 = makeCtx(null as any, () => {}); // the inference context (env set below); its `pos` anchors reports
@@ -149,15 +274,9 @@ export function checkModule(decls: Decl[], linked?: Env, hooks?: CheckHooks): Di
         break;
     }
   };
-  const isBoolOp = (e: Expr) => e.e === 'bin' && (e.op === '&&' || e.op === '||');
   const walkExpr = (e: any) => {
-    if (!e || typeof e !== 'object') return;
-    if (e.e === 'bin' && e.op === '??' && (isBoolOp(e.l) || isBoolOp(e.r)))
-      report('E4052', '`??` mixed with `&&`/`||` without parentheses');
-    for (const v of Object.values(e)) {
-      if (Array.isArray(v)) v.forEach(walkExpr);
-      else if (v && typeof v === 'object') walkExpr(v);
-    }
+    if (!includeSurface) return;
+    walkSurfaceExpr(e, () => report('E4052', '`??` mixed with `&&`/`||` without parentheses'));
   };
 
   // ---------- D30: context obligations ----------

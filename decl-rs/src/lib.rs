@@ -8,9 +8,11 @@ pub mod ast;
 pub mod checker;
 pub mod cli;
 pub mod conformance;
+pub mod core_model;
 pub mod engine;
 pub mod fmt;
 pub mod infer;
+pub mod ir;
 pub mod lsp;
 pub mod module;
 pub mod package;
@@ -25,6 +27,14 @@ pub mod semantics;
 pub mod session;
 pub mod subsume;
 pub mod yaml;
+
+/// Syntax-free semantic core and portable IR APIs.
+pub mod core {
+    pub use crate::checker::{check_module, check_semantic_module, check_surface};
+    pub use crate::core_model::*;
+    pub use crate::ir::*;
+    pub use crate::module::{link_modules, load_modules, ModuleUnit};
+}
 
 // the high-level API, in the command line's vocabulary
 pub use api::{
