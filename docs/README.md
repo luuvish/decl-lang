@@ -42,6 +42,7 @@ charter and chapters remains a defect to fix on sight (§1.4).
 | [03. v0.2 Revision Candidates](design/03_v02_revision_candidates.md) | Findings from implementing Phases 2–4 and the Phase 5 real-world sweeps, adjudicated 2026-09-01 into revisions v0.1.4–v0.1.8 (the v0.2 cycle); each entry records its outcome |
 | [04. Describe your data](design/04_positioning.md) | Current positioning: the four core messages, proof examples, documentation journey, and application boundaries (informative) |
 | [05. Semantic Core Strategy](design/05_semantic_core_strategy.md) | Proposed core separation, host-language validator APIs, state-transition contracts, and AI/MCP integration; staged deliverables, exit criteria, risks, and decision gates (informative strategy draft) |
+| [06. Stage 1: Semantic Core Separation](design/06_stage1_semantic_core.md) | Architecture boundary map across the three implementations, `decl-ir/v1` and Core API draft, compatibility risks, and the Service Graph vertical-slice plan (informative design draft) |
 
 ### Language specification (normative — the single source of truth)
 
