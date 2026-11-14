@@ -43,6 +43,7 @@ charter and chapters remains a defect to fix on sight (§1.4).
 | [04. Describe your data](design/04_positioning.md) | Current positioning: the four core messages, proof examples, documentation journey, and application boundaries (informative) |
 | [05. Semantic Core Strategy](design/05_semantic_core_strategy.md) | Proposed core separation, host-language validator APIs, state-transition contracts, and AI/MCP integration; staged deliverables, exit criteria, risks, and decision gates (informative strategy draft) |
 | [06. Stage 1: Semantic Core Separation](design/06_stage1_semantic_core.md) | Architecture boundary map across the three implementations, `decl-ir/v1` and Core API draft, compatibility risks, and the Service Graph vertical-slice plan (informative design draft) |
+| [07. Stage 2: Schema and Validator Integration](design/07_stage2_schema_integration.md) | Canonical TypeBox-style data-first `Type.*` schema descriptors, language-neutral portable expressions (syntax- and parser-free symbolic `Expr`), bidirectional type/constraint/instance/reference dependency inspection (`dependencies` / `traceDependencies`), `@doc`/`@deprecated` metadata channel, multi-boundary semantic loss policies and `x-decl-*` round-trip/hybrid coverage, Standard Schema v1 / Python `@dataclass` / Rust `serde` adapters, structural fast path, and the Work Package F comparison protocol (informative design draft) |
 
 ### Language specification (normative — the single source of truth)
 
