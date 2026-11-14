@@ -31,7 +31,17 @@ const list = (dir, ext) => (existsSync(resolve(ROOT, dir)) ? readdirSync(resolve
 
 for (const f of list('docs/specification', '.md')) add(`docs/specification/${f}`, `specification/${f.slice(0, -3)}`, { group: 'specification' });
 for (const f of list('docs/guide', '.md')) add(`docs/guide/${f}`, `guide/${f.slice(0, -3)}`);
-for (const f of list('docs/design', '.md')) add(`docs/design/${f}`, `design/${f.slice(0, -3)}`);
+// a design document whose opening Status line marks it as a draft (or planned)
+// stays in the repository and off the site until adopted
+const draftDesign = (f) => {
+  const lines = readFileSync(resolve(ROOT, 'docs/design', f), 'utf8').split('\n');
+  const end = lines.findIndex((l) => /^## /.test(l));
+  const header = end >= 0 ? lines.slice(0, end) : lines;
+  return header.some((l) => /^(?:-\s*\*\*Status\*\*|Status):\s*.*\b(?:draft|planned)\b/i.test(l.trim()));
+};
+for (const f of list('docs/design', '.md')) {
+  if (!draftDesign(f)) add(`docs/design/${f}`, `design/${f.slice(0, -3)}`);
+}
 add('docs/REVISIONS.md', 'revisions');
 add('docs/README.md', 'documentation', { hidden: true });
 // the index of the examples group lives inside its directory so the

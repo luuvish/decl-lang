@@ -41,6 +41,7 @@ charter and chapters remains a defect to fix on sight (§1.4).
 | [02. Design Decisions](design/02_design_decisions.md) | The charter: principles P1–P7, decisions D1–D36, the rejected-syntax table, the comprehensive example, vision-checklist traceability, and the revision-tracked decision log — spec chapters must not contradict it |
 | [03. v0.2 Revision Candidates](design/03_v02_revision_candidates.md) | Findings from implementing Phases 2–4 and the Phase 5 real-world sweeps, adjudicated 2026-09-01 into revisions v0.1.4–v0.1.8 (the v0.2 cycle); each entry records its outcome |
 | [04. Describe your data](design/04_positioning.md) | Current positioning: the four core messages, proof examples, documentation journey, and application boundaries (informative) |
+| [05. Semantic Core Strategy](design/05_semantic_core_strategy.md) | Proposed core separation, host-language validator APIs, state-transition contracts, and AI/MCP integration; staged deliverables, exit criteria, risks, and decision gates (informative strategy draft) |
 
 ### Language specification (normative — the single source of truth)
 
