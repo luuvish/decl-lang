@@ -1,0 +1,5 @@
+{
+  "sizes": [100, 1000],
+  "warmups": 2,
+  "samples": 9
+}

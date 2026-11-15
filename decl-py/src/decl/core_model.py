@@ -22,6 +22,7 @@ from .ir import (
 from .module import link_modules, run_universe
 from .qengine.programs import Programs
 from .semantics import (
+    ABSENT,
     ArrV,
     JObj,
     MapV,
@@ -2540,6 +2541,59 @@ def build_runtime_dependency_trace(
     }
 
 
+def _engine_value_to_core_value(eng: Any, val: Any, root_name: str) -> dict[str, Any]:
+    if val is None:
+        return cv.null()
+    if is_bool(val):
+        return cv.bool(val)
+    if is_int(val):
+        return cv.int(val)
+    if is_float(val):
+        if not math.isfinite(val):
+            return cv.null()
+        return cv.float(0.0 if val == 0.0 else val)
+    if isinstance(val, Ref):
+        return cv.str(path_str(val.segs, root_name))
+    if is_str(val):
+        return cv.str(val)
+    if isinstance(val, ArrV):
+        return cv.arr([_engine_value_to_core_value(eng, item, root_name) for item in val.items])
+    if isinstance(val, MapV):
+        return cv.obj(
+            [(k, _engine_value_to_core_value(eng, mv, root_name)) for k, mv in val.entries.items()]
+        )
+    if isinstance(val, RecInst):
+        for s in val.slots.values():
+            if not s.hidden and s.state not in ("ok", "absent", "invalid"):
+                return json_to_core_value(eng.serialize(val, root_name))
+        entries: list[tuple[str, dict[str, Any]]] = []
+        seen: set[str] = set()
+        for k in val.entry_order:
+            if k in val.slots:
+                s = val.slots[k]
+                if not s.hidden and s.kind != "der" and s.state == "ok" and s.value is not ABSENT:
+                    seen.add(k)
+                    entries.append((k, _engine_value_to_core_value(eng, s.value, root_name)))
+            elif k in val.extras:
+                seen.add(k)
+                entries.append((k, _engine_value_to_core_value(eng, val.extras[k], root_name)))
+        for k, s in val.slots.items():
+            if k in seen or s.hidden or s.kind == "der" or s.state != "ok" or s.value is ABSENT:
+                continue
+            seen.add(k)
+            entries.append((k, _engine_value_to_core_value(eng, s.value, root_name)))
+        for k, ev in val.extras.items():
+            if k not in seen:
+                seen.add(k)
+                entries.append((k, _engine_value_to_core_value(eng, ev, root_name)))
+        for k, s in val.slots.items():
+            if k in seen or s.hidden or s.state != "ok" or s.value is ABSENT:
+                continue
+            entries.append((k, _engine_value_to_core_value(eng, s.value, root_name)))
+        return cv.obj(entries)
+    return json_to_core_value(eng.serialize(val, root_name))
+
+
 # ---------------- CompiledModel & compile_model ----------------
 
 
@@ -2730,6 +2784,24 @@ class CompiledModel:
         outputs: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Evaluate requested or exported entry outputs into JSON strings and ``CoreValue``s."""
+        return self._evaluate_with_mode(inputs=inputs, outputs=outputs, include_json=True)
+
+    def evaluate_value_only(
+        self,
+        *,
+        inputs: Mapping[str, dict[str, Any]] | None = None,
+        outputs: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate requested or exported entry outputs directly to ``CoreValue``s without JSON."""
+        return self._evaluate_with_mode(inputs=inputs, outputs=outputs, include_json=False)
+
+    def _evaluate_with_mode(
+        self,
+        *,
+        inputs: Mapping[str, dict[str, Any]] | None = None,
+        outputs: Sequence[str] | None = None,
+        include_json: bool = True,
+    ) -> dict[str, Any]:
         entry, eng, diagnostics = self._run_with_inputs(inputs)
         if entry is None or eng is None or any(diag["severity"] == "error" for diag in diagnostics):
             return {
@@ -2764,9 +2836,13 @@ class CompiledModel:
                     ],
                     "portable": self._portable,
                 }
-            json_text = eng.serialize(entry.env.roots[name], name)
-            outputs_json[name] = json_text
-            outputs_value[name] = json_to_core_value(json_text)
+            root_val = entry.env.roots[name]
+            if include_json:
+                json_text = eng.serialize(root_val, name)
+                outputs_json[name] = json_text
+                outputs_value[name] = json_to_core_value(json_text)
+            else:
+                outputs_value[name] = _engine_value_to_core_value(eng, root_val, name)
         return {
             "ok": True,
             "outputs_json": outputs_json,

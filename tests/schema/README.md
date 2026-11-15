@@ -42,6 +42,10 @@ emits one JSON array of answers preserving exact object key order:
    `traceDependenciesJson()` (`instances`, `refs`, `outboundRefs`,
    `inboundRefs`, `constraints` with `passed`/`failed`/`skipped`, `forward`,
    `reverse`, and transitive closures).
+7. **`moltar_modes`**: `moltar_nested_validation_modes` exercises the five
+   `moltar`-aligned nested union validation modes (`assert_loose`,
+   `assert_strict`, `parse_open` preserving extra fields per §3.10,
+   `parse_strict`, and `invalid_strict`) across TS, Rust, and Python.
 
 The drivers, one per language, each compared with `expected.json` by
 its suite:
@@ -49,5 +53,5 @@ its suite:
 | Language | Driver | Suite |
 |---|---|---|
 | TypeScript | `decl-ts/scripts/schema-corpus.ts` | `decl-ts/tests/schema_test.ts` |
-| Rust | `decl-rs/examples/schema_corpus.rs` (Step 2B) | `decl-rs/tests/schema_test.rs` (Step 2B) |
-| Python | `decl-py/scripts/schema_corpus.py` (Step 2B) | `decl-py/tests/schema_test.py` (Step 2B) |
+| Rust | `decl-rs/examples/schema_corpus.rs` | `decl-rs/tests/schema_test.rs` |
+| Python | `decl-py/scripts/schema_corpus.py` | `decl-py/tests/schema_test.py` |

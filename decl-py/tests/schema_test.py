@@ -23,6 +23,7 @@ import pytest
 from decl.core import (
     UNSET,
     Assert,
+    Diagnostic,
     Expr,
     F,
     QuantityValue,
@@ -30,9 +31,13 @@ from decl.core import (
     SchemaError,
     Type,
     TypeCompiler,
+    When,
+    ctx,
     resolve_ref,
     schema_from_type,
+    std,
     to_json_schema,
+    tpl,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -315,3 +320,314 @@ def test_expr_ergonomics_quantity_ref_standard_and_cache() -> None:
 
     with pytest.raises(SchemaError):
         compiled.parse({"nodes": [], "links": [{"target": "$.nodes[99]"}]})
+
+
+def test_check_and_assert_valid_with_precision_and_fail_on_warn() -> None:
+    rec = TypeCompiler.compile(
+        Type.Object(
+            {
+                "ok_int": Type.Integer(),
+                "opt": Type.Optional(Type.String()),
+                "big": Type.Optional(Type.BigInt()),
+            },
+            name="PrecisionCheck",
+        )
+    )
+    assert rec.check({"ok_int": 42, "opt": UNSET}) is True
+    assert rec.check({"ok_int": 1 << 54}, max_int_bits=53) is False
+    assert rec.check({"ok_int": 1, "big": 1 << 70}, max_int_bits=53) is True
+    rec.assertValid({"ok_int": 1, "big": 1 << 70}, max_int_bits=53)
+    with pytest.raises(SchemaError) as exc_info:
+        rec.assert_valid({"ok_int": 1 << 54}, max_int_bits=53)
+    assert exc_info.value.issues[0]["code"] == "E5008"
+
+
+def test_union_object_arm_and_min_items_auto_vs_core() -> None:
+    endpoint = Type.Union(
+        [
+            Type.Object(
+                {"kind": Type.Literal("http"), "port": Type.Integer(minimum=1, maximum=65535)},
+                name="HttpEndpointPy",
+                additional_properties=False,
+            ),
+            Type.Object(
+                {"kind": Type.Literal("grpc"), "socket": Type.String(pattern="^[a-z0-9_./-]+$")},
+                name="GrpcEndpointPy",
+                additional_properties=False,
+            ),
+        ]
+    )
+    wrapper = TypeCompiler.compile(
+        Type.Object(
+            {
+                "tags": Type.Array(Type.String(), min_items=1),
+                "endpoint": endpoint,
+            },
+            name="UnionMinItemsWrapper",
+            additional_properties=False,
+        )
+    )
+    sample = {"tags": ["prod", "edge"], "endpoint": {"kind": "http", "port": 8080}}
+    auto_res = wrapper.safe_parse(sample, engine_mode="auto")
+    core_res = wrapper.safe_parse(sample, engine_mode="core")
+    assert auto_res["ok"] is True
+    assert core_res["ok"] is True
+    assert auto_res["value"] == sample
+    assert core_res["value"] == sample
+
+
+def _issue_sigs(issues: list[dict[str, object]]) -> list[tuple[object, object, object]]:
+    return [(i.get("code"), i.get("severity"), i.get("path")) for i in issues]
+
+
+def test_relational_fast_plan_and_jit_edge_cases() -> None:
+    unused_diag = Diagnostic(
+        "unused_service",
+        [("name", Type.String())],
+        severity="warn",
+        message=lambda name: tpl("unused service ", name),
+    )
+    service = Type.Object(
+        {
+            "host": Type.String(pattern="^[a-z0-9.-]+$"),
+            "port": Type.Integer(minimum=1, maximum=65535),
+            "tls": Type.Default(Type.Boolean(), False),
+        },
+        derived={"url": (Type.String(), tpl("http://", F.host, ":", F.port))},
+        asserts=[
+            Assert(
+                "has_inbound",
+                std.array.count(ctx.referrers("Link", "to")) > 0,
+                diag=unused_diag(ctx.key),
+            ),
+        ],
+        when=[
+            When(
+                F.tls,
+                asserts=[
+                    Assert("tls_port", F.port != 80, message="tls service must not use port 80")
+                ],
+            ),
+        ],
+        name="Service",
+    )
+    link = Type.Object(
+        {
+            "source": Type.Ref(service),
+            "to": Type.Ref(service),
+            "weight": Type.Default(Type.Integer(minimum=1, maximum=100), 1),
+        },
+        asserts=[Assert("no_self_loop", F.source != F.to, message="self-loop disallowed")],
+        name="Link",
+    )
+    topology = Type.Object(
+        {
+            "services": Type.Map(Type.String(), service),
+            "links": Type.Array(link),
+        },
+        name="Topology",
+    )
+    compiled = TypeCompiler.compile(topology, diagnostics=[unused_diag])
+    assert compiled.is_pure_structural is False
+
+    valid_doc = {
+        "services": {
+            "a": {"host": "api.local", "port": 8080},
+            "b": {"host": "db.local", "port": 5432, "tls": True},
+        },
+        "links": [
+            {"source": RefPath('$.services["a"]'), "to": RefPath('$.services["b"]')},
+            {"source": '$.services["b"]', "to": '$.services["a"]'},
+        ],
+    }
+    auto_res = compiled.safe_parse(valid_doc, engine_mode="auto")
+    core_res = compiled.safe_parse(valid_doc, engine_mode="core")
+    json_auto = compiled.safe_parse_json(
+        json.dumps(valid_doc),
+        engine_mode="auto",
+    )
+    assert auto_res["ok"] is True and core_res["ok"] is True and json_auto["ok"] is True
+    assert auto_res["issues"] == [] and auto_res["warnings"] == []
+    assert auto_res["value"] == core_res["value"]
+    assert json_auto["value"] == core_res["value"]
+    assert isinstance(auto_res["value"]["links"][0]["source"], RefPath)
+    assert auto_res["value"]["services"]["a"]["url"] == "http://api.local:8080"
+    assert auto_res["value"]["services"]["a"]["tls"] is False
+    assert auto_res["value"]["links"][0]["weight"] == 1
+    assert compiled.check(valid_doc, engine_mode="auto") is True
+    assert compiled.check(valid_doc, engine_mode="core") is True
+    compiled.assert_valid(valid_doc, engine_mode="auto")
+    compiled.assert_valid(valid_doc, engine_mode="core")
+
+    # W6001 warning + fail_on_warn
+    warn_doc = {
+        "services": {
+            "a": {"host": "api.local", "port": 8080},
+            "b": {"host": "db.local", "port": 5432},
+        },
+        "links": [{"source": '$.services["a"]', "to": '$.services["b"]'}],
+    }
+    warn_auto = compiled.safe_parse(warn_doc, engine_mode="auto")
+    warn_core = compiled.safe_parse(warn_doc, engine_mode="core")
+    assert warn_auto["ok"] is True and warn_core["ok"] is True
+    assert len(warn_auto["warnings"]) == 1
+    assert warn_auto["warnings"][0]["code"] == "W6001"
+    assert warn_auto["warnings"][0]["id"] == "Service.has_inbound"
+    assert _issue_sigs(warn_auto["warnings"]) == _issue_sigs(warn_core["warnings"])
+    strict_warn = compiled.with_standard_options(fail_on_warn=True)
+    assert strict_warn.check(warn_doc, engine_mode="auto") is False
+    assert strict_warn.check(warn_doc, engine_mode="core") is False
+    with pytest.raises(SchemaError):
+        strict_warn.assert_valid(warn_doc, engine_mode="auto")
+
+    # E6002, E4001, E6001, E4005 parity
+    invalid_cases = [
+        (
+            "E6002",
+            {
+                "services": {
+                    "a": {"host": "api.local", "port": 8080},
+                    "b": {"host": "db.local", "port": 5432},
+                },
+                "links": [
+                    {"source": '$.services["ghost"]', "to": '$.services["b"]'},
+                    {"source": '$["services"]["a"]', "to": '$.services["a"]'},
+                ],
+            },
+        ),
+        (
+            "E4001",
+            {
+                "services": {
+                    "a": {"host": "api.local", "port": 8080},
+                    "b": {"host": "db.local", "port": 5432},
+                },
+                "links": [
+                    {"source": '$.services["a"]', "to": "$.links[0]"},
+                    {"source": '$.services["b"]', "to": '$.services["a"]'},
+                ],
+            },
+        ),
+        (
+            "E6001",
+            {
+                "services": {"a": {"host": "api.local", "port": 80, "tls": True}},
+                "links": [{"source": '$.services["a"]', "to": '$.services["a"]'}],
+            },
+        ),
+        (
+            "E4005",
+            {
+                "services": {
+                    "a": {"host": "api.local", "port": 8080, "url": "http://supplied:1"},
+                },
+                "links": [],
+            },
+        ),
+    ]
+    for expected_code, doc in invalid_cases:
+        ra = compiled.safe_parse(doc, engine_mode="auto")
+        rc = compiled.safe_parse(doc, engine_mode="core")
+        assert ra["ok"] is False and rc["ok"] is False
+        assert any(e.get("code") == expected_code for e in ra["issues"])
+        assert _issue_sigs(ra["issues"]) == _issue_sigs(rc["issues"])
+
+    # Duplicate JSON key fallback (_REL_DUP_KEY -> core JObj) + malformed JSON E6004
+    dup_unknown = (
+        '{"services":{"a":{"host":"api.local","port":8080,"extra":1,"extra":2}},"links":[]}'
+    )
+    da = compiled.safe_parse_json(dup_unknown, engine_mode="auto")
+    dc = compiled.safe_parse_json(dup_unknown, engine_mode="core")
+    assert da["ok"] is False and dc["ok"] is False
+    assert [e.get("code") for e in da["issues"]] == [e.get("code") for e in dc["issues"]]
+    assert any(e.get("code") == "E4003" for e in da["issues"])
+    assert _issue_sigs(da["issues"]) == _issue_sigs(dc["issues"])
+
+    bad_json = '{"services":'
+    ba = compiled.safe_parse_json(bad_json, engine_mode="auto")
+    bc = compiled.safe_parse_json(bad_json, engine_mode="core")
+    assert ba["ok"] is False and bc["ok"] is False
+    assert any(e.get("code") == "E6004" for e in ba["issues"])
+    assert _issue_sigs(ba["issues"]) == _issue_sigs(bc["issues"])
+
+    # Structural JIT: -0.0 -> +0.0, open record extras + UNSET ignored, closed nested E4003
+    nz_schema = TypeCompiler.compile(
+        Type.Object(
+            {
+                "num": Type.Number(),
+                "lit": Type.Literal(0.0),
+                "rng": Type.Number(minimum=-1.0, maximum=1.0),
+            }
+        )
+    )
+    nz_in = {"num": -0.0, "lit": -0.0, "rng": -0.0}
+    nza = nz_schema.safe_parse(nz_in, engine_mode="auto")
+    nzc = nz_schema.safe_parse(nz_in, engine_mode="core")
+    assert nza["ok"] is True and nzc["ok"] is True
+    assert nza["value"] == nzc["value"]
+    for key in ("num", "lit", "rng"):
+        assert math.copysign(1.0, float(nza["value"][key])) == 1.0
+
+    open_schema = TypeCompiler.compile(
+        Type.Object(
+            {"req": Type.String(), "opt": Type.Optional(Type.Integer())},
+            additional_properties=True,
+        )
+    )
+    open_in = {"req": "ok", "opt": UNSET, "extra": 42, "skipped": UNSET}
+    oa = open_schema.safe_parse(open_in, engine_mode="auto")
+    oc = open_schema.safe_parse(open_in, engine_mode="core")
+    assert oa["ok"] is True and oc["ok"] is True
+    assert "opt" not in oa["value"] and "skipped" not in oa["value"]
+    assert oa["value"] == oc["value"] == {"req": "ok", "extra": 42}
+
+    closed_nested = TypeCompiler.compile(
+        Type.Object(
+            {
+                "a": Type.Integer(),
+                "nested": Type.Object({"ok": Type.String()}),
+            }
+        )
+    )
+    closed_in = {"a": 1, "nested": {"ok": "yes", "extraInner": 1}, "extraTop": 2}
+    ca = closed_nested.safe_parse(closed_in, engine_mode="auto")
+    cc = closed_nested.safe_parse(closed_in, engine_mode="core")
+    assert ca["ok"] is False and cc["ok"] is False
+    assert sum(1 for e in ca["issues"] if e.get("code") == "E4003") == 2
+    assert _issue_sigs(ca["issues"]) == _issue_sigs(cc["issues"])
+
+    # Python single-discriminant 1 vs True vs 1.0 guard
+    bool_int_union = TypeCompiler.compile(
+        Type.Union(
+            [
+                Type.Object({"tag": Type.Literal(1), "v": Type.String()}),
+                Type.Object({"tag": Type.Literal(True), "v": Type.Integer()}),
+            ]
+        )
+    )
+    for sample in ({"tag": 1, "v": "ok"}, {"tag": True, "v": 7}):
+        ua = bool_int_union.safe_parse(sample, engine_mode="auto")
+        uc = bool_int_union.safe_parse(sample, engine_mode="core")
+        assert ua["ok"] is True and uc["ok"] is True
+        assert ua["value"] == uc["value"]
+    for bad_sample in ({"tag": True, "v": "wrong"}, {"tag": 1, "v": 7}, {"tag": 1.0, "v": "wrong"}):
+        ua = bool_int_union.safe_parse(bad_sample, engine_mode="auto")
+        uc = bool_int_union.safe_parse(bad_sample, engine_mode="core")
+        assert ua["ok"] is False and uc["ok"] is False
+        assert _issue_sigs(ua["issues"]) == _issue_sigs(uc["issues"])
+
+    int_disc_union = TypeCompiler.compile(
+        Type.Union(
+            [
+                Type.Object({"tag": Type.Literal(1), "v": Type.String()}),
+                Type.Object({"tag": Type.Literal(2), "v": Type.Integer()}),
+            ]
+        )
+    )
+    assert int_disc_union.check({"tag": 1, "v": "ok"}, engine_mode="auto") is True
+    for bad_disc in ({"tag": True, "v": "ok"}, {"tag": 1.0, "v": "ok"}):
+        ia = int_disc_union.safe_parse(bad_disc, engine_mode="auto")
+        ic = int_disc_union.safe_parse(bad_disc, engine_mode="core")
+        assert ia["ok"] is False and ic["ok"] is False
+        assert _issue_sigs(ia["issues"]) == _issue_sigs(ic["issues"])
+        assert int_disc_union.check(bad_disc, engine_mode="auto") is False

@@ -25,6 +25,7 @@ from decl.core import (
     CompiledSchema,
     Diagnostic,
     Expr,
+    SchemaError,
     SchemaLossError,
     Type,
     TypeCompiler,
@@ -813,6 +814,160 @@ def _run_dependency_graphs(c: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_moltar_fixture(open_rec: bool) -> CompiledSchema[Any]:
+    return TypeCompiler.compile(
+        Type.Object(
+            {
+                "number": Type.Number(),
+                "negNumber": Type.Number(),
+                "maxNumber": Type.Number(),
+                "string": Type.String(),
+                "longString": Type.String(),
+                "boolean": Type.Boolean(),
+                "deeplyNested": Type.Object(
+                    {
+                        "foo": Type.String(),
+                        "num": Type.Number(),
+                        "bool": Type.Boolean(),
+                    },
+                    name="DeeplyNested",
+                    additional_properties=open_rec,
+                ),
+            },
+            name="Fixture",
+            additional_properties=open_rec,
+        )
+    )
+
+
+def _capture_assert_issues(fn: Any) -> list[dict[str, Any]]:
+    try:
+        fn()
+        return []
+    except SchemaError as err:
+        return err.issues
+
+
+def _run_moltar_modes(c: Mapping[str, Any]) -> dict[str, Any]:
+    loose = _build_moltar_fixture(True)
+    strict = _build_moltar_fixture(False)
+
+    valid_exact = {
+        "number": 1.25,
+        "negNumber": -3.5,
+        "maxNumber": 99.75,
+        "string": "alpha",
+        "longString": "omega-long",
+        "boolean": True,
+        "deeplyNested": {"foo": "bar", "num": 0.5, "bool": False},
+    }
+    valid_extra = {
+        "number": 1.25,
+        "negNumber": -3.5,
+        "maxNumber": 99.75,
+        "string": "alpha",
+        "longString": "omega-long",
+        "boolean": True,
+        "deeplyNested": {"foo": "bar", "num": 0.5, "bool": False, "extraNested": 42},
+        "extraRoot": "keep",
+    }
+    invalid_wrong_type = {
+        "number": 1.25,
+        "negNumber": -3.5,
+        "maxNumber": 99.75,
+        "string": "alpha",
+        "longString": "omega-long",
+        "boolean": True,
+        "deeplyNested": {"foo": "bar", "num": "not-a-number", "bool": False},
+    }
+    invalid_missing_nested = {
+        "number": 1.25,
+        "negNumber": -3.5,
+        "maxNumber": 99.75,
+        "string": "alpha",
+        "longString": "omega-long",
+        "boolean": True,
+        "deeplyNested": {"foo": "bar", "num": 0.5},
+    }
+
+    loose_extra_res = loose.safe_parse(valid_extra)
+    try:
+        loose.assert_valid(valid_extra)
+        loose_assert_extra_ok = True
+    except SchemaError:
+        loose_assert_extra_ok = False
+    try:
+        strict.assert_valid(valid_exact)
+        strict_assert_exact_ok = True
+    except SchemaError:
+        strict_assert_exact_ok = False
+
+    sg = _build_service_graph_schema()
+    sg_valid = {
+        "services": {
+            "api": {"host": "api.local", "port": 8443, "tls": True},
+            "db": {"host": "db.local", "port": 5432},
+        },
+        "links": [
+            {"source": '$.services["api"]', "target": '$.services["db"]'},
+            {"source": '$.services["db"]', "target": '$.services["api"]'},
+        ],
+    }
+    sg_warn = {
+        "services": {
+            "api": {"host": "api.local", "port": 8080},
+            "db": {"host": "db.local", "port": 5432},
+        },
+        "links": [{"source": '$.services["api"]', "target": '$.services["db"]'}],
+    }
+    sg_err = {
+        "services": {"api": {"host": "api.local", "port": 8080}},
+        "links": [{"source": '$.services["api"]', "target": '$.services["missing"]'}],
+    }
+    sg_fail_warn = sg.with_standard_options(fail_on_warn=True)
+
+    return {
+        "name": c["name"],
+        "loose_is_pure": loose.is_pure_structural,
+        "strict_is_pure": strict.is_pure_structural,
+        "loose_check_exact": loose.check(valid_exact),
+        "loose_check_extra": loose.check(valid_extra),
+        "loose_parse_extra_ok": loose_extra_res["ok"],
+        "loose_extra_root": (
+            loose_extra_res["value"]["extraRoot"] if loose_extra_res["ok"] else None
+        ),
+        "loose_extra_nested": (
+            loose_extra_res["value"]["deeplyNested"]["extraNested"]
+            if loose_extra_res["ok"]
+            else None
+        ),
+        "loose_assert_extra_ok": loose_assert_extra_ok,
+        "strict_check_exact": strict.check(valid_exact),
+        "strict_check_extra": strict.check(valid_extra),
+        "strict_check_wrong_type": strict.check(invalid_wrong_type),
+        "strict_check_missing": strict.check(invalid_missing_nested),
+        "strict_assert_exact_ok": strict_assert_exact_ok,
+        "strict_assert_extra_issues": _capture_assert_issues(
+            lambda: strict.assert_valid(valid_extra)
+        ),
+        "strict_assert_wrong_type_issues": _capture_assert_issues(
+            lambda: strict.assert_valid(invalid_wrong_type)
+        ),
+        "strict_assert_missing_issues": _capture_assert_issues(
+            lambda: strict.assert_valid(invalid_missing_nested)
+        ),
+        "strict_core_check_exact": strict.check(valid_exact, engine_mode="core"),
+        "strict_core_check_wrong_type": strict.check(invalid_wrong_type, engine_mode="core"),
+        "sg_check_valid": sg.check(sg_valid),
+        "sg_check_warn_default": sg.check(sg_warn),
+        "sg_check_warn_fail": sg_fail_warn.check(sg_warn),
+        "sg_assert_warn_fail_issues": _capture_assert_issues(
+            lambda: sg_fail_warn.assert_valid(sg_warn)
+        ),
+        "sg_check_error": sg.check(sg_err),
+    }
+
+
 def _run_case_raw(c: Mapping[str, Any]) -> dict[str, Any]:
     op = c["op"]
     if op == "ir_convergence_service_graph":
@@ -831,6 +986,8 @@ def _run_case_raw(c: Mapping[str, Any]) -> dict[str, Any]:
         return _run_json_schema_foreign_import(c)
     if op == "dependency_graphs":
         return _run_dependency_graphs(c)
+    if op == "moltar_modes":
+        return _run_moltar_modes(c)
     raise ValueError(f"unknown schema corpus op: {op} ({c['name']})")
 
 

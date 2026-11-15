@@ -4,12 +4,11 @@
 //!
 //! Imports zero parser modules (`parse.rs` and `tree-sitter` are never imported).
 
-use crate::ast::{TPart, Tail};
+use crate::ast::{Expr as AstExpr, MemberAst, TPart, Tail};
 use crate::core_model::{
-    compile_model, core_diag_to_schema_issue, normalize_path_segments, normalize_trace_path,
-    value_to_core_value, CompileOptions, CompileResult, CompiledModel, CoreInput, CoreValue,
-    DependencyQueryOptions, EvaluateOptions, PathSeg, RuntimeDependencyTrace, SchemaIssue,
-    StaticDependencyGraph, StripRootSpec, TraceOptions,
+    compile_model, core_diag_to_schema_issue, value_to_core_value, CompileOptions, CompileResult,
+    CompiledModel, CoreInput, CoreValue, DependencyQueryOptions, EvaluateOptions, PathSeg,
+    RuntimeDependencyTrace, SchemaIssue, StaticDependencyGraph, StripRootSpec, TraceOptions,
 };
 use crate::ir::{
     canonical_float, fail_msg, validate_ir_envelope, validate_json_rfc8259, CoreDiagnostic,
@@ -18,11 +17,15 @@ use crate::ir::{
     IrSeverity, IrTemplatePart, IrType, IrTypedParam, IR_VERSION,
 };
 use crate::semantics::{
-    leaf_recs, parse_path, path_str, read_json, rec_members, seg_text, sort_diags, Diag, MKind,
-    Num, RTk, Seg, Value, RT,
+    cmp_path, dot_spellable, leaf_recs, parse_path, path_str_iter, read_json, rec_members,
+    seg_text, Env, MKind, Num, RTk, Seg, Value, RT,
 };
+use crate::subsume::subsumes;
 use indexmap::IndexMap;
 use num_bigint::BigInt;
+use regex::Regex;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -4354,7 +4357,7 @@ pub fn is_pure_structural_envelope(envelope: &IrEnvelope) -> bool {
     true
 }
 
-// ---------------- Pure structural fast validator ----------------
+// ---------------- Compiled pure structural fast plan ----------------
 
 struct FastDiag {
     severity: IrSeverity,
@@ -4364,7 +4367,129 @@ struct FastDiag {
     code: String,
 }
 
-struct FastTaint;
+#[derive(Clone)]
+struct FastTail {
+    id: Option<String>,
+    message: String,
+}
+
+#[derive(Clone)]
+enum FastPrimKind {
+    Int,
+    Float,
+    Bool,
+    String,
+    Null,
+    Other(String),
+}
+
+#[derive(Clone)]
+enum FastLitVal {
+    Null,
+    Bool(bool),
+    Str(String),
+    Int(BigInt, Option<i64>),
+    Float(f64),
+    Unsupported,
+}
+
+#[derive(Clone)]
+struct FastMemberPlan {
+    name: String,
+    optional: bool,
+    plans: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct FastRecPlan {
+    closed_suffix: String,
+    open: bool,
+    declared_set: FxHashSet<String>,
+    member_index: FxHashMap<String, usize>,
+    members: Vec<FastMemberPlan>,
+}
+
+#[derive(Clone)]
+enum FastSingleDisc {
+    Str {
+        field: String,
+        map: FxHashMap<String, usize>,
+    },
+    Bool {
+        field: String,
+        map: [Option<usize>; 2],
+    },
+    Int {
+        field: String,
+        map: FxHashMap<i64, usize>,
+        big: Vec<(BigInt, usize)>,
+    },
+}
+
+#[derive(Clone)]
+struct FastUnionLeaf {
+    plan: usize,
+    disc_sets: FxHashMap<String, Vec<FastLitVal>>,
+}
+
+#[derive(Clone)]
+enum FastNodeKind {
+    Prim(FastPrimKind),
+    Lit {
+        val: FastLitVal,
+        fail_msg: String,
+    },
+    RangeInt {
+        lo: BigInt,
+        hi: BigInt,
+        lo_i64: Option<i64>,
+        hi_i64: Option<i64>,
+        excl: bool,
+        fail_msg: String,
+    },
+    RangeFloat {
+        lo: f64,
+        hi: f64,
+        excl: bool,
+        fail_msg: String,
+    },
+    Pattern {
+        re: Regex,
+        fail_msg: String,
+    },
+    Arr {
+        elem: usize,
+        lo: Option<i64>,
+        hi: Option<i64>,
+        size_err_hi: i64,
+    },
+    Map {
+        key: usize,
+        val: usize,
+    },
+    Rec(FastRecPlan),
+    Union {
+        arms: Vec<usize>,
+        leaves: Vec<FastUnionLeaf>,
+        top_disc_names: Vec<String>,
+        single_disc: Option<FastSingleDisc>,
+    },
+    Isect(Vec<usize>),
+    Any,
+    Other,
+}
+
+#[derive(Clone)]
+struct FastNode {
+    kind: FastNodeKind,
+    tail: Option<FastTail>,
+}
+
+#[derive(Clone)]
+struct CompiledFastPlan {
+    nodes: Vec<FastNode>,
+    root: usize,
+}
 
 fn num_to_bigint(n: &Num) -> BigInt {
     match n {
@@ -4385,22 +4510,10 @@ fn bigint_to_exact_f64(b: &BigInt) -> Option<f64> {
     if !f.is_finite() {
         return None;
     }
-    // Check lossless float round-trip within safe integer precision or exact IEEE exponent
-    if f.abs() <= 9_007_199_254_740_991.0 && BigInt::from(f as i64) == *b {
-        Some(if f == 0.0 { 0.0 } else { f })
-    } else {
-        // Fallback exact parse via decimal comparison when beyond 2^53 (rare in schemas)
-        Some(if f == 0.0 { 0.0 } else { f })
-    }
+    Some(if f == 0.0 { 0.0 } else { f })
 }
 
-fn fast_fail(
-    rt: &RT,
-    segs: &[Seg],
-    msg: String,
-    code: &str,
-    diags: &mut Vec<FastDiag>,
-) -> Result<CoreValue, FastTaint> {
+fn extract_fast_tail(rt: &RT) -> Option<FastTail> {
     let tail = rt.tail.borrow();
     if let Some(Tail::Inline { template, .. }) = &*tail {
         let text: String = template
@@ -4410,63 +4523,56 @@ fn fast_fail(
                 _ => None,
             })
             .collect();
-        diags.push(FastDiag {
-            severity: IrSeverity::Error,
+        return Some(FastTail {
             id: rt.name.borrow().clone(),
             message: text,
-            segs: segs.to_vec(),
-            code: "E4001".into(),
-        });
-    } else {
-        diags.push(FastDiag {
-            severity: IrSeverity::Error,
-            id: None,
-            message: msg,
-            segs: segs.to_vec(),
-            code: code.to_string(),
         });
     }
-    Err(FastTaint)
+    None
 }
 
-fn fast_kind_matches(raw: &CoreValue, rt: &RT) -> bool {
-    match &rt.k {
-        RTk::Prim(name) => match name.as_str() {
-            "int" => matches!(raw, CoreValue::Int(_)),
-            "float" => matches!(raw, CoreValue::Float(_) | CoreValue::Int(_)),
-            "bool" => matches!(raw, CoreValue::Bool(_)),
-            "string" => matches!(raw, CoreValue::Str(_)),
-            "null" => matches!(raw, CoreValue::Null),
-            _ => false,
-        },
-        RTk::Lit(v) => match (v, raw) {
-            (Value::Null, CoreValue::Null) => true,
-            (Value::Bool(a), CoreValue::Bool(b)) => a == b,
-            (Value::Str(a), CoreValue::Str(b)) => a.as_ref() == b.as_str(),
-            (Value::Int(a), CoreValue::Int(b)) => &num_to_bigint(a) == b,
-            (Value::Float(a), CoreValue::Float(b)) => a == b,
-            _ => false,
-        },
-        RTk::Range { base, .. } => {
-            if base == "int" {
-                matches!(raw, CoreValue::Int(_))
-            } else {
-                matches!(raw, CoreValue::Float(_) | CoreValue::Int(_))
-            }
+fn value_to_fast_lit(v: &Value) -> FastLitVal {
+    match v {
+        Value::Null => FastLitVal::Null,
+        Value::Bool(b) => FastLitVal::Bool(*b),
+        Value::Str(s) => FastLitVal::Str(s.to_string()),
+        Value::Int(n) => {
+            let b = num_to_bigint(n);
+            let small = i64::try_from(&b).ok();
+            FastLitVal::Int(b, small)
         }
-        RTk::Pattern { .. } => matches!(raw, CoreValue::Str(_)),
-        RTk::Arr { .. } => matches!(raw, CoreValue::Array(_)),
-        RTk::Rec(_) | RTk::Map { .. } => matches!(raw, CoreValue::Object(_)),
-        _ => true,
+        Value::Float(f) => FastLitVal::Float(*f),
+        _ => FastLitVal::Unsupported,
     }
 }
 
-fn fast_lit_set(leaf: &RT, field_name: &str) -> Option<Vec<Value>> {
+fn fast_lit_eq_core(mv: &CoreValue, target: &FastLitVal) -> bool {
+    match (target, mv) {
+        (FastLitVal::Null, CoreValue::Null) => true,
+        (FastLitVal::Bool(a), CoreValue::Bool(b)) => a == b,
+        (FastLitVal::Str(a), CoreValue::Str(b)) => a == b,
+        (FastLitVal::Int(a, small), CoreValue::Int(b)) => {
+            if let Some(sa) = small {
+                if let Ok(sb) = i64::try_from(b) {
+                    return *sa == sb;
+                }
+            }
+            a == b
+        }
+        (FastLitVal::Float(a), CoreValue::Float(b)) => *b == *a,
+        (FastLitVal::Float(a), CoreValue::Int(b)) => {
+            bigint_to_exact_f64(b).is_some_and(|f| f == *a)
+        }
+        _ => false,
+    }
+}
+
+fn fast_lit_set(leaf: &RT, field_name: &str) -> Option<Vec<FastLitVal>> {
     let mems = rec_members(leaf);
     let mem = mems.iter().find(|m| m.name == field_name)?;
     let t = mem.ty.as_ref()?;
     match &t.k {
-        RTk::Lit(v) => Some(vec![v.clone()]),
+        RTk::Lit(v) => Some(vec![value_to_fast_lit(v)]),
         RTk::Union(arms) => {
             let arms_ref = arms.borrow();
             if arms_ref.iter().all(|a| matches!(a.k, RTk::Lit(_))) {
@@ -4474,7 +4580,7 @@ fn fast_lit_set(leaf: &RT, field_name: &str) -> Option<Vec<Value>> {
                     arms_ref
                         .iter()
                         .filter_map(|a| match &a.k {
-                            RTk::Lit(v) => Some(v.clone()),
+                            RTk::Lit(v) => Some(value_to_fast_lit(v)),
                             _ => None,
                         })
                         .collect(),
@@ -4487,355 +4593,4685 @@ fn fast_lit_set(leaf: &RT, field_name: &str) -> Option<Vec<Value>> {
     }
 }
 
-fn fast_lit_eq(mv: &CoreValue, target: &Value) -> bool {
-    match (target, mv) {
-        (Value::Null, CoreValue::Null) => true,
-        (Value::Bool(a), CoreValue::Bool(b)) => a == b,
-        (Value::Str(a), CoreValue::Str(b)) => a.as_ref() == b.as_str(),
-        (Value::Int(a), CoreValue::Int(b)) => &num_to_bigint(a) == b,
-        (Value::Float(a), CoreValue::Float(b)) => a == b,
-        (Value::Float(a), CoreValue::Int(b)) => bigint_to_exact_f64(b).is_some_and(|f| f == *a),
-        _ => false,
+fn build_single_disc(field: &str, leaves: &[FastUnionLeaf]) -> Option<FastSingleDisc> {
+    enum Mode {
+        Str,
+        Bool,
+        Int,
+    }
+    let mut mode: Option<Mode> = None;
+    for leaf in leaves {
+        let vals = leaf.disc_sets.get(field)?;
+        if vals.is_empty() {
+            return None;
+        }
+        for v in vals {
+            match (v, &mode) {
+                (FastLitVal::Str(_), None) => mode = Some(Mode::Str),
+                (FastLitVal::Str(_), Some(Mode::Str)) => {}
+                (FastLitVal::Bool(_), None) => mode = Some(Mode::Bool),
+                (FastLitVal::Bool(_), Some(Mode::Bool)) => {}
+                (FastLitVal::Int(_, _), None) => mode = Some(Mode::Int),
+                (FastLitVal::Int(_, _), Some(Mode::Int)) => {}
+                _ => return None,
+            }
+        }
+    }
+    match mode? {
+        Mode::Str => {
+            let mut map = FxHashMap::default();
+            for leaf in leaves {
+                for v in leaf.disc_sets.get(field)? {
+                    if let FastLitVal::Str(s) = v {
+                        if map.contains_key(s.as_str()) {
+                            return None;
+                        }
+                        map.insert(s.clone(), leaf.plan);
+                    }
+                }
+            }
+            Some(FastSingleDisc::Str {
+                field: field.to_string(),
+                map,
+            })
+        }
+        Mode::Bool => {
+            let mut map: [Option<usize>; 2] = [None, None];
+            for leaf in leaves {
+                for v in leaf.disc_sets.get(field)? {
+                    if let FastLitVal::Bool(b) = v {
+                        let slot = usize::from(*b);
+                        if map[slot].is_some() {
+                            return None;
+                        }
+                        map[slot] = Some(leaf.plan);
+                    }
+                }
+            }
+            Some(FastSingleDisc::Bool {
+                field: field.to_string(),
+                map,
+            })
+        }
+        Mode::Int => {
+            let mut map = FxHashMap::default();
+            let mut big: Vec<(BigInt, usize)> = Vec::new();
+            for leaf in leaves {
+                for v in leaf.disc_sets.get(field)? {
+                    if let FastLitVal::Int(b, small) = v {
+                        if let Some(i) = small {
+                            if map.contains_key(i) {
+                                return None;
+                            }
+                            map.insert(*i, leaf.plan);
+                        } else {
+                            if big.iter().any(|(existing, _)| existing == b) {
+                                return None;
+                            }
+                            big.push((b.clone(), leaf.plan));
+                        }
+                    }
+                }
+            }
+            Some(FastSingleDisc::Int {
+                field: field.to_string(),
+                map,
+                big,
+            })
+        }
     }
 }
 
-fn validate_fast(
-    raw: &CoreValue,
-    rt: &RT,
-    segs: &[Seg],
-    diags: &mut Vec<FastDiag>,
-) -> Result<CoreValue, FastTaint> {
-    match &rt.k {
-        RTk::Prim(name) => match name.as_str() {
-            "int" => {
-                if let CoreValue::Int(b) = raw {
-                    Ok(CoreValue::Int(b.clone()))
-                } else {
-                    fast_fail(rt, segs, "expected int".into(), "E4001", diags)
-                }
-            }
-            "float" => match raw {
-                CoreValue::Float(f) if f.is_finite() => {
-                    Ok(CoreValue::Float(if *f == 0.0 { 0.0 } else { *f }))
-                }
-                CoreValue::Int(b) => {
-                    if let Some(f) = bigint_to_exact_f64(b) {
-                        Ok(CoreValue::Float(f))
+struct FastCompiler {
+    nodes: Vec<FastNode>,
+    seen: FxHashMap<usize, usize>,
+}
+
+impl FastCompiler {
+    fn compile(rt: &RT) -> CompiledFastPlan {
+        let mut compiler = Self {
+            nodes: Vec::new(),
+            seen: FxHashMap::default(),
+        };
+        let root = compiler.compile_node(rt);
+        CompiledFastPlan {
+            nodes: compiler.nodes,
+            root,
+        }
+    }
+
+    fn compile_node(&mut self, rt: &RT) -> usize {
+        let ptr = Rc::as_ptr(rt) as usize;
+        if let Some(&idx) = self.seen.get(&ptr) {
+            return idx;
+        }
+        let idx = self.nodes.len();
+        self.nodes.push(FastNode {
+            kind: FastNodeKind::Any,
+            tail: None,
+        });
+        self.seen.insert(ptr, idx);
+
+        let tail = extract_fast_tail(rt);
+        let kind = match &rt.k {
+            RTk::Prim(name) => FastNodeKind::Prim(match name.as_str() {
+                "int" => FastPrimKind::Int,
+                "float" => FastPrimKind::Float,
+                "bool" => FastPrimKind::Bool,
+                "string" => FastPrimKind::String,
+                "null" => FastPrimKind::Null,
+                other => FastPrimKind::Other(other.to_string()),
+            }),
+            RTk::Lit(v) => FastNodeKind::Lit {
+                val: value_to_fast_lit(v),
+                fail_msg: format!("expected {v:?}"),
+            },
+            RTk::Range { lo, hi, excl, base } => {
+                if base == "int" {
+                    let lo_b = match lo {
+                        Value::Int(n) => num_to_bigint(n),
+                        _ => BigInt::from(0),
+                    };
+                    let hi_b = match hi {
+                        Value::Int(n) => num_to_bigint(n),
+                        _ => BigInt::from(0),
+                    };
+                    let valid = matches!((lo, hi), (Value::Int(_), Value::Int(_)));
+                    if valid {
+                        FastNodeKind::RangeInt {
+                            lo_i64: i64::try_from(&lo_b).ok(),
+                            hi_i64: i64::try_from(&hi_b).ok(),
+                            fail_msg: format!(
+                                "out of range {lo_b}..{}{hi_b}",
+                                if *excl { "<" } else { "" }
+                            ),
+                            lo: lo_b,
+                            hi: hi_b,
+                            excl: *excl,
+                        }
                     } else {
-                        fast_fail(rt, segs, "expected float".into(), "E4001", diags)
+                        FastNodeKind::Other
+                    }
+                } else {
+                    let lo_f = match lo {
+                        Value::Float(f) => Some(*f),
+                        Value::Int(i) => Some(num_to_f64(i)),
+                        _ => None,
+                    };
+                    let hi_f = match hi {
+                        Value::Float(f) => Some(*f),
+                        Value::Int(i) => Some(num_to_f64(i)),
+                        _ => None,
+                    };
+                    if let (Some(lf), Some(hf)) = (lo_f, hi_f) {
+                        FastNodeKind::RangeFloat {
+                            lo: lf,
+                            hi: hf,
+                            excl: *excl,
+                            fail_msg: format!(
+                                "out of range {lo:?}..{}{hi:?}",
+                                if *excl { "<" } else { "" }
+                            ),
+                        }
+                    } else {
+                        FastNodeKind::Other
                     }
                 }
-                _ => fast_fail(rt, segs, "expected float".into(), "E4001", diags),
+            }
+            RTk::Pattern { src, re } => FastNodeKind::Pattern {
+                re: re.clone(),
+                fail_msg: format!("does not match /{src}/"),
             },
-            "bool" => match raw {
-                CoreValue::Bool(b) => Ok(CoreValue::Bool(*b)),
-                _ => fast_fail(rt, segs, "expected bool".into(), "E4001", diags),
+            RTk::Arr { elem, lo, hi } => FastNodeKind::Arr {
+                elem: self.compile_node(elem),
+                lo: *lo,
+                hi: *hi,
+                size_err_hi: hi.unwrap_or(i64::MAX),
             },
-            "string" => match raw {
-                CoreValue::Str(s) => Ok(CoreValue::Str(s.clone())),
-                _ => fast_fail(rt, segs, "expected string".into(), "E4001", diags),
+            RTk::Map { key, val } => FastNodeKind::Map {
+                key: self.compile_node(key),
+                val: self.compile_node(val),
             },
-            "null" => match raw {
-                CoreValue::Null => Ok(CoreValue::Null),
-                _ => fast_fail(rt, segs, "expected null".into(), "E4001", diags),
-            },
-            other => fast_fail(rt, segs, format!("expected {other:?}"), "E4001", diags),
-        },
-        RTk::Lit(v) => {
-            let matched = match (v, raw) {
-                (Value::Null, CoreValue::Null) => Some(CoreValue::Null),
-                (Value::Bool(a), CoreValue::Bool(b)) if a == b => Some(CoreValue::Bool(*b)),
-                (Value::Str(a), CoreValue::Str(b)) if a.as_ref() == b.as_str() => {
-                    Some(CoreValue::Str(b.clone()))
+            RTk::Rec(rec) => {
+                let open = rec.open.get();
+                let members_ref = rec.members.borrow();
+                let rec_name = rt.name.borrow().clone();
+                let closed_suffix = rec_name.map(|nm| format!(" {nm}")).unwrap_or_default();
+                let mut declared_set = FxHashSet::default();
+                declared_set.reserve(members_ref.len());
+                let mut member_index = FxHashMap::default();
+                member_index.reserve(members_ref.len());
+                let mut members = Vec::with_capacity(members_ref.len());
+                for (mi, mem) in members_ref.iter().enumerate() {
+                    declared_set.insert(mem.name.clone());
+                    member_index.insert(mem.name.clone(), mi);
+                    let mut plans = Vec::new();
+                    if let Some(conj) = &mem.conj {
+                        plans.reserve(conj.len());
+                        for sub_ty in conj {
+                            plans.push(self.compile_node(sub_ty));
+                        }
+                    } else if let Some(ty) = &mem.ty {
+                        plans.push(self.compile_node(ty));
+                    }
+                    members.push(FastMemberPlan {
+                        name: mem.name.clone(),
+                        optional: mem.kind == MKind::Opt,
+                        plans,
+                    });
                 }
-                (Value::Int(a), CoreValue::Int(b)) if &num_to_bigint(a) == b => {
-                    Some(CoreValue::Int(b.clone()))
+                FastNodeKind::Rec(FastRecPlan {
+                    closed_suffix,
+                    open,
+                    declared_set,
+                    member_index,
+                    members,
+                })
+            }
+            RTk::Union(arms_cell) => {
+                let arm_rts: Vec<RT> = arms_cell.borrow().iter().cloned().collect();
+                let arms: Vec<usize> = arm_rts.iter().map(|a| self.compile_node(a)).collect();
+                let leaf_rt_list = leaf_recs(rt);
+                let mut leaves = Vec::with_capacity(leaf_rt_list.len());
+                let top_disc_names: Vec<String> = if leaf_rt_list.is_empty() {
+                    Vec::new()
+                } else {
+                    let first_mems = rec_members(&leaf_rt_list[0]);
+                    first_mems
+                        .iter()
+                        .map(|m| m.name.clone())
+                        .filter(|n| leaf_rt_list.iter().all(|l| fast_lit_set(l, n).is_some()))
+                        .collect()
+                };
+                for leaf in &leaf_rt_list {
+                    let leaf_plan = self.compile_node(leaf);
+                    let mut disc_sets = FxHashMap::default();
+                    let mems = rec_members(leaf);
+                    for mem in mems.iter() {
+                        if let Some(vals) = fast_lit_set(leaf, &mem.name) {
+                            disc_sets.insert(mem.name.clone(), vals);
+                        }
+                    }
+                    leaves.push(FastUnionLeaf {
+                        plan: leaf_plan,
+                        disc_sets,
+                    });
                 }
-                (Value::Float(a), CoreValue::Float(b)) if a == b => Some(CoreValue::Float(*b)),
-                _ => None,
-            };
-            if let Some(out) = matched {
-                Ok(out)
-            } else {
-                fast_fail(rt, segs, format!("expected {v:?}"), "E4001", diags)
+                let single_disc = if top_disc_names.len() == 1 && !leaves.is_empty() {
+                    build_single_disc(&top_disc_names[0], &leaves)
+                } else {
+                    None
+                };
+                FastNodeKind::Union {
+                    arms,
+                    leaves,
+                    top_disc_names,
+                    single_disc,
+                }
+            }
+            RTk::IsectN(arms) => {
+                FastNodeKind::Isect(arms.iter().map(|a| self.compile_node(a)).collect())
+            }
+            RTk::Any => FastNodeKind::Any,
+            _ => FastNodeKind::Other,
+        };
+        self.nodes[idx] = FastNode { kind, tail };
+        idx
+    }
+}
+
+impl CompiledFastPlan {
+    fn fail_node(
+        node: &FastNode,
+        segs: &[Seg],
+        msg: String,
+        code: &str,
+        diags: &mut Vec<FastDiag>,
+    ) {
+        if let Some(t) = &node.tail {
+            diags.push(FastDiag {
+                severity: IrSeverity::Error,
+                id: t.id.clone(),
+                message: t.message.clone(),
+                segs: segs.to_vec(),
+                code: "E4001".into(),
+            });
+        } else {
+            diags.push(FastDiag {
+                severity: IrSeverity::Error,
+                id: None,
+                message: msg,
+                segs: segs.to_vec(),
+                code: code.to_string(),
+            });
+        }
+    }
+
+    fn check_kind_matches(&self, raw: &CoreValue, idx: usize) -> bool {
+        match &self.nodes[idx].kind {
+            FastNodeKind::Prim(p) => match p {
+                FastPrimKind::Int => matches!(raw, CoreValue::Int(_)),
+                FastPrimKind::Float => matches!(raw, CoreValue::Float(_) | CoreValue::Int(_)),
+                FastPrimKind::Bool => matches!(raw, CoreValue::Bool(_)),
+                FastPrimKind::String => matches!(raw, CoreValue::Str(_)),
+                FastPrimKind::Null => matches!(raw, CoreValue::Null),
+                FastPrimKind::Other(_) => false,
+            },
+            FastNodeKind::Lit { val, .. } => match (val, raw) {
+                (FastLitVal::Null, CoreValue::Null) => true,
+                (FastLitVal::Bool(a), CoreValue::Bool(b)) => a == b,
+                (FastLitVal::Str(a), CoreValue::Str(b)) => a == b,
+                (FastLitVal::Int(a, _), CoreValue::Int(b)) => a == b,
+                (FastLitVal::Float(_), CoreValue::Float(_) | CoreValue::Int(_)) => true,
+                _ => false,
+            },
+            FastNodeKind::RangeInt { .. } => matches!(raw, CoreValue::Int(_)),
+            FastNodeKind::RangeFloat { .. } => {
+                matches!(raw, CoreValue::Float(_) | CoreValue::Int(_))
+            }
+            FastNodeKind::Pattern { .. } => matches!(raw, CoreValue::Str(_)),
+            FastNodeKind::Arr { .. } => matches!(raw, CoreValue::Array(_)),
+            FastNodeKind::Rec(_) | FastNodeKind::Map { .. } => matches!(raw, CoreValue::Object(_)),
+            _ => true,
+        }
+    }
+
+    fn route_single_disc_core(
+        entries: &[(String, CoreValue)],
+        sd: &FastSingleDisc,
+    ) -> Option<usize> {
+        match sd {
+            FastSingleDisc::Str { field, map } => {
+                if let Some((_, CoreValue::Str(mv))) =
+                    entries.iter().rev().find(|(k, _)| k == field)
+                {
+                    return map.get(mv.as_str()).copied();
+                }
+                None
+            }
+            FastSingleDisc::Bool { field, map } => {
+                if let Some((_, CoreValue::Bool(mv))) =
+                    entries.iter().rev().find(|(k, _)| k == field)
+                {
+                    return map[usize::from(*mv)];
+                }
+                None
+            }
+            FastSingleDisc::Int { field, map, big } => {
+                if let Some((_, CoreValue::Int(mv))) =
+                    entries.iter().rev().find(|(k, _)| k == field)
+                {
+                    if let Ok(i) = i64::try_from(mv) {
+                        return map.get(&i).copied();
+                    }
+                    return big.iter().find(|(b, _)| b == mv).map(|(_, p)| *p);
+                }
+                None
             }
         }
-        RTk::Range { lo, hi, excl, base } => {
-            if base == "int" {
-                let CoreValue::Int(bv) = raw else {
-                    return fast_fail(rt, segs, "expected int in range".into(), "E4001", diags);
-                };
-                let (Value::Int(lo_n), Value::Int(hi_n)) = (lo, hi) else {
-                    return fast_fail(rt, segs, "expected int in range".into(), "E4001", diags);
-                };
-                let lo_b = num_to_bigint(lo_n);
-                let hi_b = num_to_bigint(hi_n);
-                let ok_hi = if *excl { bv < &hi_b } else { bv <= &hi_b };
-                if bv >= &lo_b && ok_hi {
-                    Ok(CoreValue::Int(bv.clone()))
-                } else {
-                    fast_fail(
-                        rt,
-                        segs,
-                        format!(
-                            "out of range {lo_b}..{}{hi_b}",
-                            if *excl { "<" } else { "" }
-                        ),
-                        "E4001",
-                        diags,
-                    )
+    }
+
+    fn route_union_core(
+        &self,
+        entries: &[(String, CoreValue)],
+        cands: &[&FastUnionLeaf],
+        top_disc_names: &[String],
+    ) -> Option<usize> {
+        if cands.len() <= 1 {
+            return cands.first().map(|l| l.plan);
+        }
+        let owned_names: Vec<String>;
+        let disc_names: &[String] = if !top_disc_names.is_empty() {
+            top_disc_names
+        } else {
+            let first = cands[0];
+            owned_names = first
+                .disc_sets
+                .keys()
+                .filter(|n| cands.iter().all(|l| l.disc_sets.contains_key(*n)))
+                .cloned()
+                .collect();
+            &owned_names
+        };
+        for n in disc_names {
+            let Some((_, mv)) = entries.iter().rev().find(|(k, _)| k == n) else {
+                continue;
+            };
+            let kept: Vec<&FastUnionLeaf> = cands
+                .iter()
+                .copied()
+                .filter(|l| {
+                    l.disc_sets
+                        .get(n.as_str())
+                        .is_some_and(|vs| vs.iter().any(|v| fast_lit_eq_core(mv, v)))
+                })
+                .collect();
+            if !kept.is_empty() && kept.len() < cands.len() {
+                if let Some(hit) = self.route_union_core(entries, &kept, &[]) {
+                    return Some(hit);
                 }
-            } else {
+            }
+        }
+        None
+    }
+
+    fn check_node(&self, raw: &CoreValue, idx: usize) -> bool {
+        match &self.nodes[idx].kind {
+            FastNodeKind::Prim(p) => match p {
+                FastPrimKind::Int => matches!(raw, CoreValue::Int(_)),
+                FastPrimKind::Float => match raw {
+                    CoreValue::Float(f) => f.is_finite(),
+                    CoreValue::Int(b) => bigint_to_exact_f64(b).is_some(),
+                    _ => false,
+                },
+                FastPrimKind::Bool => matches!(raw, CoreValue::Bool(_)),
+                FastPrimKind::String => matches!(raw, CoreValue::Str(_)),
+                FastPrimKind::Null => matches!(raw, CoreValue::Null),
+                FastPrimKind::Other(_) => false,
+            },
+            FastNodeKind::Lit { val, .. } => fast_lit_eq_core(raw, val),
+            FastNodeKind::RangeInt {
+                lo,
+                hi,
+                lo_i64,
+                hi_i64,
+                excl,
+                ..
+            } => {
+                let CoreValue::Int(bv) = raw else {
+                    return false;
+                };
+                if let (Some(li), Some(hi_val), Ok(iv)) = (lo_i64, hi_i64, i64::try_from(bv)) {
+                    let ok_hi = if *excl { iv < *hi_val } else { iv <= *hi_val };
+                    return iv >= *li && ok_hi;
+                }
+                let ok_hi = if *excl { bv < hi } else { bv <= hi };
+                bv >= lo && ok_hi
+            }
+            FastNodeKind::RangeFloat { lo, hi, excl, .. } => {
                 let nv = match raw {
                     CoreValue::Float(f) if f.is_finite() => Some(if *f == 0.0 { 0.0 } else { *f }),
                     CoreValue::Int(b) => bigint_to_exact_f64(b),
                     _ => None,
                 };
                 let Some(nv) = nv else {
-                    return fast_fail(rt, segs, "expected float in range".into(), "E4001", diags);
+                    return false;
                 };
-                let lo_f = match lo {
-                    Value::Float(f) => *f,
-                    Value::Int(i) => num_to_f64(i),
-                    _ => {
-                        return fast_fail(
-                            rt,
-                            segs,
-                            "expected float in range".into(),
-                            "E4001",
-                            diags,
-                        )
+                let ok_hi = if *excl { nv < *hi } else { nv <= *hi };
+                nv >= *lo && ok_hi
+            }
+            FastNodeKind::Pattern { re, .. } => {
+                matches!(raw, CoreValue::Str(s) if re.is_match(s))
+            }
+            FastNodeKind::Arr { elem, lo, hi, .. } => {
+                let CoreValue::Array(items) = raw else {
+                    return false;
+                };
+                if let Some(l) = lo {
+                    let n = items.len() as i64;
+                    let h = hi.unwrap_or(i64::MAX);
+                    if n < *l || n > h {
+                        return false;
                     }
+                }
+                items.iter().all(|it| self.check_node(it, *elem))
+            }
+            FastNodeKind::Map { key, val } => {
+                let CoreValue::Object(entries) = raw else {
+                    return false;
                 };
-                let hi_f = match hi {
-                    Value::Float(f) => *f,
-                    Value::Int(i) => num_to_f64(i),
-                    _ => {
-                        return fast_fail(
-                            rt,
-                            segs,
-                            "expected float in range".into(),
-                            "E4001",
-                            diags,
-                        )
+                for (k, v) in entries {
+                    let k_cv = CoreValue::Str(k.clone());
+                    if !self.check_node(&k_cv, *key) || !self.check_node(v, *val) {
+                        return false;
                     }
+                }
+                true
+            }
+            FastNodeKind::Rec(rec) => {
+                let CoreValue::Object(entries) = raw else {
+                    return false;
                 };
-                let ok_hi = if *excl { nv < hi_f } else { nv <= hi_f };
-                if nv >= lo_f && ok_hi {
-                    Ok(CoreValue::Float(nv))
-                } else {
-                    fast_fail(
-                        rt,
-                        segs,
-                        format!(
-                            "out of range {lo:?}..{}{hi:?}",
-                            if *excl { "<" } else { "" }
-                        ),
-                        "E4001",
-                        diags,
-                    )
+                if entries.len() > 24 || rec.members.len() > 24 {
+                    let mut supplied: FxHashMap<&str, &CoreValue> = FxHashMap::default();
+                    supplied.reserve(entries.len());
+                    for (k, v) in entries {
+                        if !rec.open && !rec.declared_set.contains(k.as_str()) {
+                            return false;
+                        }
+                        supplied.insert(k.as_str(), v);
+                    }
+                    for mem in &rec.members {
+                        let Some(raw_v) = supplied.get(mem.name.as_str()).copied() else {
+                            if !mem.optional {
+                                return false;
+                            }
+                            continue;
+                        };
+                        for &p in &mem.plans {
+                            if !self.check_node(raw_v, p) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
                 }
+                let mut present_declared = 0usize;
+                for mem in &rec.members {
+                    if let Some((_, raw_v)) = entries.iter().rev().find(|(k, _)| k == &mem.name) {
+                        present_declared += 1;
+                        for &p in &mem.plans {
+                            if !self.check_node(raw_v, p) {
+                                return false;
+                            }
+                        }
+                    } else if !mem.optional {
+                        return false;
+                    }
+                }
+                if rec.open || entries.len() == present_declared {
+                    return true;
+                }
+                entries
+                    .iter()
+                    .all(|(k, _)| rec.declared_set.contains(k.as_str()))
             }
+            FastNodeKind::Union {
+                arms,
+                leaves,
+                top_disc_names,
+                single_disc,
+            } => {
+                if let CoreValue::Object(entries) = raw {
+                    if !leaves.is_empty() {
+                        let hit = if let Some(sd) = single_disc {
+                            Self::route_single_disc_core(entries, sd)
+                        } else {
+                            let leaf_refs: Vec<&FastUnionLeaf> = leaves.iter().collect();
+                            self.route_union_core(entries, &leaf_refs, top_disc_names)
+                        };
+                        let Some(hit) = hit else {
+                            return false;
+                        };
+                        return self.check_node(raw, hit);
+                    }
+                }
+                for &arm in arms {
+                    if self.check_kind_matches(raw, arm) {
+                        return self.check_node(raw, arm);
+                    }
+                }
+                false
+            }
+            FastNodeKind::Isect(arms) => arms.iter().all(|&a| self.check_node(raw, a)),
+            FastNodeKind::Any => true,
+            FastNodeKind::Other => false,
         }
-        RTk::Pattern { src, re } => match raw {
-            CoreValue::Str(s) if re.is_match(s) => Ok(CoreValue::Str(s.clone())),
-            _ => fast_fail(rt, segs, format!("does not match /{src}/"), "E4001", diags),
-        },
-        RTk::Arr { elem, lo, hi } => {
-            let CoreValue::Array(items) = raw else {
-                return fast_fail(rt, segs, "expected array".into(), "E4001", diags);
-            };
-            if let Some(l) = lo {
-                let n = items.len() as i64;
-                let h = hi.unwrap_or(i64::MAX);
-                if n < *l || n > h {
-                    return fast_fail(
-                        rt,
-                        segs,
-                        format!("array size {n} outside {l}..{h}"),
-                        "E4001",
-                        diags,
-                    );
-                }
-            }
-            let mut out = Vec::with_capacity(items.len());
-            let mut child_segs = segs.to_vec();
-            for (i, item) in items.iter().enumerate() {
-                child_segs.push(Seg::Idx(i));
-                if let Ok(v) = validate_fast(item, elem, &child_segs, diags) {
-                    out.push(v);
-                }
-                child_segs.pop();
-            }
-            Ok(CoreValue::Array(out))
-        }
-        RTk::Map { key, val } => {
-            let CoreValue::Object(entries) = raw else {
-                return fast_fail(rt, segs, "expected map".into(), "E4001", diags);
-            };
-            let mut out = Vec::with_capacity(entries.len());
-            let mut child_segs = segs.to_vec();
-            for (k, v) in entries {
-                let k_cv = CoreValue::Str(k.clone());
-                if validate_fast(&k_cv, key, segs, diags).is_err() {
-                    continue;
-                }
-                child_segs.push(Seg::Key(Rc::from(k.as_str())));
-                if let Ok(mv) = validate_fast(v, val, &child_segs, diags) {
-                    out.push((k.clone(), mv));
-                }
-                child_segs.pop();
-            }
-            Ok(CoreValue::Object(out))
-        }
-        RTk::Rec(rec) => {
-            let CoreValue::Object(entries) = raw else {
-                diags.push(FastDiag {
-                    severity: IrSeverity::Error,
-                    id: None,
-                    message: "expected record".into(),
-                    segs: segs.to_vec(),
-                    code: "E4001".into(),
-                });
-                return Err(FastTaint);
-            };
-            let open = rec.open.get();
-            let members = rec.members.borrow();
-            let supplied: HashMap<&str, &CoreValue> =
-                entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            let declared: BTreeSet<&str> = members.iter().map(|m| m.name.as_str()).collect();
-            let rec_name = rt.name.borrow().clone();
-            let mut out = Vec::with_capacity(entries.len());
-            for (k, v) in entries {
-                if !declared.contains(k.as_str()) {
-                    if open {
-                        out.push((k.clone(), v.clone()));
+    }
+
+    fn check(&self, raw: &CoreValue) -> bool {
+        self.check_node(raw, self.root)
+    }
+
+    fn validate_node(
+        &self,
+        raw: &CoreValue,
+        idx: usize,
+        segs: &mut Vec<Seg>,
+        diags: &mut Vec<FastDiag>,
+    ) -> Option<CoreValue> {
+        let node = &self.nodes[idx];
+        match &node.kind {
+            FastNodeKind::Prim(p) => match p {
+                FastPrimKind::Int => {
+                    if let CoreValue::Int(b) = raw {
+                        Some(CoreValue::Int(b.clone()))
                     } else {
-                        let mut csegs = segs.to_vec();
-                        csegs.push(Seg::Name(Rc::from(k.as_str())));
-                        let suffix = rec_name
-                            .as_ref()
-                            .map(|nm| format!(" {nm}"))
-                            .unwrap_or_default();
+                        Self::fail_node(node, segs, "expected int".into(), "E4001", diags);
+                        None
+                    }
+                }
+                FastPrimKind::Float => match raw {
+                    CoreValue::Float(f) if f.is_finite() => {
+                        Some(CoreValue::Float(if *f == 0.0 { 0.0 } else { *f }))
+                    }
+                    CoreValue::Int(b) => {
+                        if let Some(f) = bigint_to_exact_f64(b) {
+                            Some(CoreValue::Float(f))
+                        } else {
+                            Self::fail_node(node, segs, "expected float".into(), "E4001", diags);
+                            None
+                        }
+                    }
+                    _ => {
+                        Self::fail_node(node, segs, "expected float".into(), "E4001", diags);
+                        None
+                    }
+                },
+                FastPrimKind::Bool => match raw {
+                    CoreValue::Bool(b) => Some(CoreValue::Bool(*b)),
+                    _ => {
+                        Self::fail_node(node, segs, "expected bool".into(), "E4001", diags);
+                        None
+                    }
+                },
+                FastPrimKind::String => match raw {
+                    CoreValue::Str(s) => Some(CoreValue::Str(s.clone())),
+                    _ => {
+                        Self::fail_node(node, segs, "expected string".into(), "E4001", diags);
+                        None
+                    }
+                },
+                FastPrimKind::Null => match raw {
+                    CoreValue::Null => Some(CoreValue::Null),
+                    _ => {
+                        Self::fail_node(node, segs, "expected null".into(), "E4001", diags);
+                        None
+                    }
+                },
+                FastPrimKind::Other(other) => {
+                    Self::fail_node(node, segs, format!("expected {other:?}"), "E4001", diags);
+                    None
+                }
+            },
+            FastNodeKind::Lit { val, fail_msg } => match (val, raw) {
+                (FastLitVal::Null, CoreValue::Null) => Some(CoreValue::Null),
+                (FastLitVal::Bool(a), CoreValue::Bool(b)) if a == b => Some(CoreValue::Bool(*b)),
+                (FastLitVal::Str(a), CoreValue::Str(b)) if a == b => {
+                    Some(CoreValue::Str(b.clone()))
+                }
+                (FastLitVal::Int(a, _), CoreValue::Int(b)) if a == b => {
+                    Some(CoreValue::Int(b.clone()))
+                }
+                (FastLitVal::Float(a), CoreValue::Float(b)) if *b == *a => {
+                    Some(CoreValue::Float(if *b == 0.0 { 0.0 } else { *b }))
+                }
+                (FastLitVal::Float(a), CoreValue::Int(b))
+                    if bigint_to_exact_f64(b).is_some_and(|f| f == *a) =>
+                {
+                    Some(CoreValue::Float(if *a == 0.0 { 0.0 } else { *a }))
+                }
+                _ => {
+                    Self::fail_node(node, segs, fail_msg.clone(), "E4001", diags);
+                    None
+                }
+            },
+            FastNodeKind::RangeInt {
+                lo,
+                hi,
+                lo_i64,
+                hi_i64,
+                excl,
+                fail_msg,
+            } => {
+                let CoreValue::Int(bv) = raw else {
+                    Self::fail_node(node, segs, "expected int in range".into(), "E4001", diags);
+                    return None;
+                };
+                let ok =
+                    if let (Some(li), Some(hi_val), Ok(iv)) = (lo_i64, hi_i64, i64::try_from(bv)) {
+                        iv >= *li && if *excl { iv < *hi_val } else { iv <= *hi_val }
+                    } else {
+                        bv >= lo && if *excl { bv < hi } else { bv <= hi }
+                    };
+                if ok {
+                    Some(CoreValue::Int(bv.clone()))
+                } else {
+                    Self::fail_node(node, segs, fail_msg.clone(), "E4001", diags);
+                    None
+                }
+            }
+            FastNodeKind::RangeFloat {
+                lo,
+                hi,
+                excl,
+                fail_msg,
+            } => {
+                let nv = match raw {
+                    CoreValue::Float(f) if f.is_finite() => Some(if *f == 0.0 { 0.0 } else { *f }),
+                    CoreValue::Int(b) => bigint_to_exact_f64(b),
+                    _ => None,
+                };
+                let Some(nv) = nv else {
+                    Self::fail_node(node, segs, "expected float in range".into(), "E4001", diags);
+                    return None;
+                };
+                let ok_hi = if *excl { nv < *hi } else { nv <= *hi };
+                if nv >= *lo && ok_hi {
+                    Some(CoreValue::Float(nv))
+                } else {
+                    Self::fail_node(node, segs, fail_msg.clone(), "E4001", diags);
+                    None
+                }
+            }
+            FastNodeKind::Pattern { re, fail_msg } => match raw {
+                CoreValue::Str(s) if re.is_match(s) => Some(CoreValue::Str(s.clone())),
+                _ => {
+                    Self::fail_node(node, segs, fail_msg.clone(), "E4001", diags);
+                    None
+                }
+            },
+            FastNodeKind::Arr {
+                elem,
+                lo,
+                hi,
+                size_err_hi,
+            } => {
+                let CoreValue::Array(items) = raw else {
+                    Self::fail_node(node, segs, "expected array".into(), "E4001", diags);
+                    return None;
+                };
+                if let Some(l) = lo {
+                    let n = items.len() as i64;
+                    let h = hi.unwrap_or(i64::MAX);
+                    if n < *l || n > h {
+                        Self::fail_node(
+                            node,
+                            segs,
+                            format!("array size {n} outside {l}..{size_err_hi}"),
+                            "E4001",
+                            diags,
+                        );
+                        return None;
+                    }
+                }
+                let mut out = Vec::with_capacity(items.len());
+                segs.push(Seg::Idx(0));
+                let depth = segs.len() - 1;
+                for (i, item) in items.iter().enumerate() {
+                    segs[depth] = Seg::Idx(i);
+                    if let Some(v) = self.validate_node(item, *elem, segs, diags) {
+                        out.push(v);
+                    }
+                }
+                segs.pop();
+                Some(CoreValue::Array(out))
+            }
+            FastNodeKind::Map { key, val } => {
+                let CoreValue::Object(entries) = raw else {
+                    Self::fail_node(node, segs, "expected map".into(), "E4001", diags);
+                    return None;
+                };
+                let key_is_any_str = matches!(
+                    self.nodes[*key].kind,
+                    FastNodeKind::Prim(FastPrimKind::String) | FastNodeKind::Any
+                );
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    if !key_is_any_str {
+                        let k_cv = CoreValue::Str(k.clone());
+                        if self.validate_node(&k_cv, *key, segs, diags).is_none() {
+                            continue;
+                        }
+                    }
+                    segs.push(Seg::Key(Rc::from(k.as_str())));
+                    if let Some(mv) = self.validate_node(v, *val, segs, diags) {
+                        out.push((k.clone(), mv));
+                    }
+                    segs.pop();
+                }
+                Some(CoreValue::Object(out))
+            }
+            FastNodeKind::Rec(rec) => {
+                let CoreValue::Object(entries) = raw else {
+                    diags.push(FastDiag {
+                        severity: IrSeverity::Error,
+                        id: None,
+                        message: "expected record".into(),
+                        segs: segs.clone(),
+                        code: "E4001".into(),
+                    });
+                    return None;
+                };
+                let mut raw_slots: Vec<Option<&CoreValue>> = vec![None; rec.members.len()];
+                let mut order: Vec<isize> = Vec::with_capacity(entries.len());
+                for (ei, (k, v)) in entries.iter().enumerate() {
+                    if let Some(&mi) = rec.member_index.get(k.as_str()) {
+                        if raw_slots[mi].is_none() {
+                            order.push(mi as isize);
+                        }
+                        raw_slots[mi] = Some(v);
+                    } else if rec.open {
+                        order.push(-1 - (ei as isize));
+                    } else {
+                        segs.push(Seg::Name(Rc::from(k.as_str())));
                         diags.push(FastDiag {
                             severity: IrSeverity::Error,
                             id: None,
-                            message: format!("undeclared member {k} on closed record{suffix}"),
-                            segs: csegs,
+                            message: format!(
+                                "undeclared member {k} on closed record{}",
+                                rec.closed_suffix
+                            ),
+                            segs: segs.clone(),
                             code: "E4003".into(),
                         });
+                        segs.pop();
                     }
                 }
-            }
-            let mut csegs = segs.to_vec();
-            for mem in members.iter() {
-                let Some(raw_v) = supplied.get(mem.name.as_str()).copied() else {
-                    if mem.kind != MKind::Opt {
-                        let mut msegs = segs.to_vec();
-                        msegs.push(Seg::Name(Rc::from(mem.name.as_str())));
-                        diags.push(FastDiag {
-                            severity: IrSeverity::Error,
-                            id: None,
-                            message: format!("required member {} missing", mem.name),
-                            segs: msegs,
-                            code: "E4002".into(),
-                        });
-                    }
-                    continue;
-                };
-                csegs.push(Seg::Name(Rc::from(mem.name.as_str())));
-                let mut res_v = raw_v.clone();
-                let mut ok = true;
-                if let Some(conj) = &mem.conj {
-                    for sub_ty in conj {
-                        match validate_fast(&res_v, sub_ty, &csegs, diags) {
-                            Ok(v) => res_v = v,
-                            Err(FastTaint) => {
+                let mut val_slots: Vec<Option<CoreValue>> = vec![None; rec.members.len()];
+                for (mi, mem) in rec.members.iter().enumerate() {
+                    let Some(raw_v) = raw_slots[mi] else {
+                        if !mem.optional {
+                            segs.push(Seg::Name(Rc::from(mem.name.as_str())));
+                            diags.push(FastDiag {
+                                severity: IrSeverity::Error,
+                                id: None,
+                                message: format!("required member {} missing", mem.name),
+                                segs: segs.clone(),
+                                code: "E4002".into(),
+                            });
+                            segs.pop();
+                        }
+                        continue;
+                    };
+                    segs.push(Seg::Name(Rc::from(mem.name.as_str())));
+                    let res_v = if mem.plans.len() == 1 {
+                        self.validate_node(raw_v, mem.plans[0], segs, diags)
+                    } else {
+                        let mut cur = raw_v.clone();
+                        let mut ok = true;
+                        for &p in &mem.plans {
+                            if let Some(v) = self.validate_node(&cur, p, segs, diags) {
+                                cur = v;
+                            } else {
                                 ok = false;
                                 break;
                             }
                         }
-                    }
-                } else if let Some(ty) = &mem.ty {
-                    match validate_fast(raw_v, ty, &csegs, diags) {
-                        Ok(v) => res_v = v,
-                        Err(FastTaint) => ok = false,
+                        ok.then_some(cur)
+                    };
+                    segs.pop();
+                    val_slots[mi] = res_v;
+                }
+                let mut out = Vec::with_capacity(entries.len());
+                for tag in order {
+                    if tag >= 0 {
+                        let mi = tag as usize;
+                        if let Some(v) = val_slots[mi].take() {
+                            out.push((rec.members[mi].name.clone(), v));
+                        }
+                    } else {
+                        let ei = (-1 - tag) as usize;
+                        out.push(entries[ei].clone());
                     }
                 }
-                csegs.pop();
-                if ok {
-                    out.push((mem.name.clone(), res_v));
+                Some(CoreValue::Object(out))
+            }
+            FastNodeKind::Union {
+                arms,
+                leaves,
+                top_disc_names,
+                single_disc,
+            } => {
+                if let CoreValue::Object(entries) = raw {
+                    if !leaves.is_empty() {
+                        let hit = if let Some(sd) = single_disc {
+                            Self::route_single_disc_core(entries, sd)
+                        } else {
+                            let leaf_refs: Vec<&FastUnionLeaf> = leaves.iter().collect();
+                            self.route_union_core(entries, &leaf_refs, top_disc_names)
+                        };
+                        if let Some(hit) = hit {
+                            return self.validate_node(raw, hit, segs, diags);
+                        }
+                        Self::fail_node(
+                            node,
+                            segs,
+                            "no union arm matches discriminant".into(),
+                            "E4001",
+                            diags,
+                        );
+                        return None;
+                    }
+                }
+                for &arm in arms {
+                    if self.check_kind_matches(raw, arm) {
+                        return self.validate_node(raw, arm, segs, diags);
+                    }
+                }
+                Self::fail_node(node, segs, "no union arm matches".into(), "E4001", diags);
+                None
+            }
+            FastNodeKind::Isect(arms) => {
+                let mut out = raw.clone();
+                for &arm in arms {
+                    out = self.validate_node(raw, arm, segs, diags)?;
+                }
+                Some(out)
+            }
+            FastNodeKind::Any => Some(raw.clone()),
+            FastNodeKind::Other => {
+                Self::fail_node(node, segs, "unsupported fast type".into(), "E4001", diags);
+                None
+            }
+        }
+    }
+
+    fn validate(&self, raw: &CoreValue, diags: &mut Vec<FastDiag>) -> Option<CoreValue> {
+        let mut segs = Vec::with_capacity(8);
+        self.validate_node(raw, self.root, &mut segs, diags)
+    }
+}
+
+#[cfg(feature = "serde")]
+fn serde_lit_eq(mv: &serde_json::Value, target: &FastLitVal) -> bool {
+    match (target, mv) {
+        (FastLitVal::Null, serde_json::Value::Null) => true,
+        (FastLitVal::Bool(a), serde_json::Value::Bool(b)) => a == b,
+        (FastLitVal::Str(a), serde_json::Value::String(b)) => a == b,
+        (FastLitVal::Int(a, small), serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                return small.is_some_and(|si| si == i);
+            }
+            if let Some(u) = n.as_u64() {
+                return *a == BigInt::from(u);
+            }
+            false
+        }
+        (FastLitVal::Float(a), serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                let f = i as f64;
+                return f.is_finite() && f == *a;
+            }
+            if let Some(u) = n.as_u64() {
+                let f = u as f64;
+                return f.is_finite() && f == *a;
+            }
+            n.as_f64().is_some_and(|f| f.is_finite() && f == *a)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "serde")]
+impl CompiledFastPlan {
+    fn check_serde_kind_matches(&self, raw: &serde_json::Value, idx: usize) -> bool {
+        match &self.nodes[idx].kind {
+            FastNodeKind::Prim(p) => match p {
+                FastPrimKind::Int => {
+                    matches!(raw, serde_json::Value::Number(n) if n.is_i64() || n.is_u64())
+                }
+                FastPrimKind::Float => matches!(raw, serde_json::Value::Number(_)),
+                FastPrimKind::Bool => matches!(raw, serde_json::Value::Bool(_)),
+                FastPrimKind::String => matches!(raw, serde_json::Value::String(_)),
+                FastPrimKind::Null => matches!(raw, serde_json::Value::Null),
+                FastPrimKind::Other(_) => false,
+            },
+            FastNodeKind::Lit { val, .. } => match (val, raw) {
+                (FastLitVal::Null, serde_json::Value::Null) => true,
+                (FastLitVal::Bool(a), serde_json::Value::Bool(b)) => a == b,
+                (FastLitVal::Str(a), serde_json::Value::String(b)) => a == b,
+                (FastLitVal::Int(_, _), serde_json::Value::Number(n)) => n.is_i64() || n.is_u64(),
+                (FastLitVal::Float(_), serde_json::Value::Number(_)) => true,
+                _ => false,
+            },
+            FastNodeKind::RangeInt { .. } => {
+                matches!(raw, serde_json::Value::Number(n) if n.is_i64() || n.is_u64())
+            }
+            FastNodeKind::RangeFloat { .. } => matches!(raw, serde_json::Value::Number(_)),
+            FastNodeKind::Pattern { .. } => matches!(raw, serde_json::Value::String(_)),
+            FastNodeKind::Arr { .. } => matches!(raw, serde_json::Value::Array(_)),
+            FastNodeKind::Rec(_) | FastNodeKind::Map { .. } => {
+                matches!(raw, serde_json::Value::Object(_))
+            }
+            _ => true,
+        }
+    }
+
+    fn route_single_disc_serde(
+        map: &serde_json::Map<String, serde_json::Value>,
+        sd: &FastSingleDisc,
+    ) -> Option<usize> {
+        match sd {
+            FastSingleDisc::Str { field, map: sm } => {
+                if let Some(serde_json::Value::String(mv)) = map.get(field) {
+                    return sm.get(mv.as_str()).copied();
+                }
+                None
+            }
+            FastSingleDisc::Bool { field, map: bm } => {
+                if let Some(serde_json::Value::Bool(mv)) = map.get(field) {
+                    return bm[usize::from(*mv)];
+                }
+                None
+            }
+            FastSingleDisc::Int {
+                field,
+                map: im,
+                big,
+            } => {
+                if let Some(serde_json::Value::Number(n)) = map.get(field) {
+                    if let Some(i) = n.as_i64() {
+                        return im.get(&i).copied();
+                    }
+                    if let Some(u) = n.as_u64() {
+                        let ub = BigInt::from(u);
+                        return big.iter().find(|(b, _)| *b == ub).map(|(_, p)| *p);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn route_union_serde(
+        &self,
+        map: &serde_json::Map<String, serde_json::Value>,
+        cands: &[&FastUnionLeaf],
+        top_disc_names: &[String],
+    ) -> Option<usize> {
+        if cands.len() <= 1 {
+            return cands.first().map(|l| l.plan);
+        }
+        let owned_names: Vec<String>;
+        let disc_names: &[String] = if !top_disc_names.is_empty() {
+            top_disc_names
+        } else {
+            let first = cands[0];
+            owned_names = first
+                .disc_sets
+                .keys()
+                .filter(|n| cands.iter().all(|l| l.disc_sets.contains_key(*n)))
+                .cloned()
+                .collect();
+            &owned_names
+        };
+        for n in disc_names {
+            let Some(mv) = map.get(n.as_str()) else {
+                continue;
+            };
+            let kept: Vec<&FastUnionLeaf> = cands
+                .iter()
+                .copied()
+                .filter(|l| {
+                    l.disc_sets
+                        .get(n.as_str())
+                        .is_some_and(|vs| vs.iter().any(|v| serde_lit_eq(mv, v)))
+                })
+                .collect();
+            if !kept.is_empty() && kept.len() < cands.len() {
+                if let Some(hit) = self.route_union_serde(map, &kept, &[]) {
+                    return Some(hit);
                 }
             }
-            Ok(CoreValue::Object(out))
         }
-        RTk::Union(arms_cell) => {
-            let leaves = leaf_recs(rt);
-            if matches!(raw, CoreValue::Object(_)) && !leaves.is_empty() {
-                let CoreValue::Object(entries) = raw else {
-                    unreachable!();
+        None
+    }
+
+    fn check_serde_node(&self, raw: &serde_json::Value, idx: usize) -> bool {
+        match &self.nodes[idx].kind {
+            FastNodeKind::Prim(p) => match p {
+                FastPrimKind::Int => {
+                    matches!(raw, serde_json::Value::Number(n) if n.is_i64() || n.is_u64())
+                }
+                FastPrimKind::Float => match raw {
+                    serde_json::Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+                    _ => false,
+                },
+                FastPrimKind::Bool => matches!(raw, serde_json::Value::Bool(_)),
+                FastPrimKind::String => matches!(raw, serde_json::Value::String(_)),
+                FastPrimKind::Null => matches!(raw, serde_json::Value::Null),
+                FastPrimKind::Other(_) => false,
+            },
+            FastNodeKind::Lit { val, .. } => serde_lit_eq(raw, val),
+            FastNodeKind::RangeInt {
+                lo,
+                hi,
+                lo_i64,
+                hi_i64,
+                excl,
+                ..
+            } => {
+                let serde_json::Value::Number(n) = raw else {
+                    return false;
                 };
-                let entry_map: HashMap<&str, &CoreValue> =
-                    entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                fn route(cands: &[RT], entry_map: &HashMap<&str, &CoreValue>) -> Option<RT> {
-                    if cands.len() <= 1 {
-                        return cands.first().cloned();
+                if let Some(iv) = n.as_i64() {
+                    if let (Some(li), Some(hi_val)) = (lo_i64, hi_i64) {
+                        let ok_hi = if *excl { iv < *hi_val } else { iv <= *hi_val };
+                        return iv >= *li && ok_hi;
                     }
-                    let first_mems = rec_members(&cands[0]);
-                    let disc_names: Vec<String> = first_mems
-                        .iter()
-                        .map(|m| m.name.clone())
-                        .filter(|n| cands.iter().all(|l| fast_lit_set(l, n).is_some()))
-                        .collect();
-                    for n in disc_names {
-                        let Some(mv) = entry_map.get(n.as_str()).copied() else {
-                            continue;
+                    let bv = BigInt::from(iv);
+                    let ok_hi = if *excl { bv < *hi } else { bv <= *hi };
+                    return bv >= *lo && ok_hi;
+                }
+                if let Some(u) = n.as_u64() {
+                    let bv = BigInt::from(u);
+                    let ok_hi = if *excl { bv < *hi } else { bv <= *hi };
+                    return bv >= *lo && ok_hi;
+                }
+                false
+            }
+            FastNodeKind::RangeFloat { lo, hi, excl, .. } => {
+                let serde_json::Value::Number(n) = raw else {
+                    return false;
+                };
+                let Some(f) = n.as_f64().filter(|f| f.is_finite()) else {
+                    return false;
+                };
+                let nv = if f == 0.0 { 0.0 } else { f };
+                let ok_hi = if *excl { nv < *hi } else { nv <= *hi };
+                nv >= *lo && ok_hi
+            }
+            FastNodeKind::Pattern { re, .. } => {
+                matches!(raw, serde_json::Value::String(s) if re.is_match(s))
+            }
+            FastNodeKind::Arr { elem, lo, hi, .. } => {
+                let serde_json::Value::Array(items) = raw else {
+                    return false;
+                };
+                if let Some(l) = lo {
+                    let n = items.len() as i64;
+                    let h = hi.unwrap_or(i64::MAX);
+                    if n < *l || n > h {
+                        return false;
+                    }
+                }
+                items.iter().all(|it| self.check_serde_node(it, *elem))
+            }
+            FastNodeKind::Map { key, val } => {
+                let serde_json::Value::Object(map) = raw else {
+                    return false;
+                };
+                for (k, v) in map {
+                    let k_ok = match &self.nodes[*key].kind {
+                        FastNodeKind::Prim(FastPrimKind::String) | FastNodeKind::Any => true,
+                        FastNodeKind::Pattern { re, .. } => re.is_match(k),
+                        FastNodeKind::Lit {
+                            val: FastLitVal::Str(a),
+                            ..
+                        } => a == k,
+                        _ => {
+                            let kv = serde_json::Value::String(k.clone());
+                            self.check_serde_node(&kv, *key)
+                        }
+                    };
+                    if !k_ok || !self.check_serde_node(v, *val) {
+                        return false;
+                    }
+                }
+                true
+            }
+            FastNodeKind::Rec(rec) => {
+                let serde_json::Value::Object(map) = raw else {
+                    return false;
+                };
+                let mut present_declared = 0usize;
+                for mem in &rec.members {
+                    if let Some(v) = map.get(&mem.name) {
+                        present_declared += 1;
+                        for &p in &mem.plans {
+                            if !self.check_serde_node(v, p) {
+                                return false;
+                            }
+                        }
+                    } else if !mem.optional {
+                        return false;
+                    }
+                }
+                rec.open || map.len() == present_declared
+            }
+            FastNodeKind::Union {
+                arms,
+                leaves,
+                top_disc_names,
+                single_disc,
+            } => {
+                if let serde_json::Value::Object(map) = raw {
+                    if !leaves.is_empty() {
+                        let hit = if let Some(sd) = single_disc {
+                            Self::route_single_disc_serde(map, sd)
+                        } else {
+                            let leaf_refs: Vec<&FastUnionLeaf> = leaves.iter().collect();
+                            self.route_union_serde(map, &leaf_refs, top_disc_names)
                         };
-                        let kept: Vec<RT> = cands
+                        let Some(hit) = hit else {
+                            return false;
+                        };
+                        return self.check_serde_node(raw, hit);
+                    }
+                }
+                for &arm in arms {
+                    if self.check_serde_kind_matches(raw, arm) {
+                        return self.check_serde_node(raw, arm);
+                    }
+                }
+                false
+            }
+            FastNodeKind::Isect(arms) => arms.iter().all(|&a| self.check_serde_node(raw, a)),
+            FastNodeKind::Any => true,
+            FastNodeKind::Other => false,
+        }
+    }
+
+    fn check_serde(&self, raw: &serde_json::Value) -> bool {
+        self.check_serde_node(raw, self.root)
+    }
+
+    fn normalize_serde_node(&self, raw: &serde_json::Value, idx: usize) -> serde_json::Value {
+        match &self.nodes[idx].kind {
+            FastNodeKind::Prim(FastPrimKind::Float)
+            | FastNodeKind::RangeFloat { .. }
+            | FastNodeKind::Lit {
+                val: FastLitVal::Float(_),
+                ..
+            } => {
+                if let serde_json::Value::Number(n) = raw {
+                    if let Some(f) = n.as_f64() {
+                        let nf = if f == 0.0 { 0.0 } else { f };
+                        if let Some(num) = serde_json::Number::from_f64(nf) {
+                            return serde_json::Value::Number(num);
+                        }
+                    }
+                }
+                raw.clone()
+            }
+            FastNodeKind::Arr { elem, .. } => {
+                if let serde_json::Value::Array(items) = raw {
+                    serde_json::Value::Array(
+                        items
                             .iter()
-                            .filter(|l| {
-                                fast_lit_set(l, &n)
-                                    .is_some_and(|vs| vs.iter().any(|v| fast_lit_eq(mv, v)))
-                            })
-                            .cloned()
-                            .collect();
-                        if !kept.is_empty() && kept.len() < cands.len() {
-                            if let Some(r) = route(&kept, entry_map) {
-                                return Some(r);
+                            .map(|it| self.normalize_serde_node(it, *elem))
+                            .collect(),
+                    )
+                } else {
+                    raw.clone()
+                }
+            }
+            FastNodeKind::Map { val, .. } => {
+                if let serde_json::Value::Object(map) = raw {
+                    let mut out = serde_json::Map::with_capacity(map.len());
+                    for (k, v) in map {
+                        out.insert(k.clone(), self.normalize_serde_node(v, *val));
+                    }
+                    serde_json::Value::Object(out)
+                } else {
+                    raw.clone()
+                }
+            }
+            FastNodeKind::Rec(rec) => {
+                if let serde_json::Value::Object(map) = raw {
+                    let mut out = serde_json::Map::with_capacity(map.len());
+                    for (k, v) in map {
+                        if !rec.declared_set.contains(k.as_str()) && rec.open {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    for mem in &rec.members {
+                        if let Some(v) = map.get(&mem.name) {
+                            let mut cur = v.clone();
+                            for &p in &mem.plans {
+                                cur = self.normalize_serde_node(&cur, p);
+                            }
+                            out.insert(mem.name.clone(), cur);
+                        }
+                    }
+                    serde_json::Value::Object(out)
+                } else {
+                    raw.clone()
+                }
+            }
+            FastNodeKind::Union {
+                arms,
+                leaves,
+                top_disc_names,
+                single_disc,
+            } => {
+                if let serde_json::Value::Object(map) = raw {
+                    if !leaves.is_empty() {
+                        let hit = if let Some(sd) = single_disc {
+                            Self::route_single_disc_serde(map, sd)
+                        } else {
+                            let leaf_refs: Vec<&FastUnionLeaf> = leaves.iter().collect();
+                            self.route_union_serde(map, &leaf_refs, top_disc_names)
+                        };
+                        if let Some(hit) = hit {
+                            return self.normalize_serde_node(raw, hit);
+                        }
+                    }
+                }
+                for &arm in arms {
+                    if self.check_serde_kind_matches(raw, arm) {
+                        return self.normalize_serde_node(raw, arm);
+                    }
+                }
+                raw.clone()
+            }
+            FastNodeKind::Isect(arms) => {
+                if let Some(&last) = arms.last() {
+                    self.normalize_serde_node(raw, last)
+                } else {
+                    raw.clone()
+                }
+            }
+            _ => raw.clone(),
+        }
+    }
+
+    fn normalize_serde(&self, raw: &serde_json::Value) -> serde_json::Value {
+        self.normalize_serde_node(raw, self.root)
+    }
+
+    fn validate_serde_node(
+        &self,
+        raw: &serde_json::Value,
+        idx: usize,
+        segs: &mut Vec<Seg>,
+        diags: &mut Vec<FastDiag>,
+    ) -> Option<serde_json::Value> {
+        let node = &self.nodes[idx];
+        match &node.kind {
+            FastNodeKind::Prim(p) => match p {
+                FastPrimKind::Int => match raw {
+                    serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => Some(raw.clone()),
+                    _ => {
+                        Self::fail_node(node, segs, "expected int".into(), "E4001", diags);
+                        None
+                    }
+                },
+                FastPrimKind::Float => {
+                    if let serde_json::Value::Number(n) = raw {
+                        if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                            let nf = if f == 0.0 { 0.0 } else { f };
+                            if let Some(num) = serde_json::Number::from_f64(nf) {
+                                return Some(serde_json::Value::Number(num));
                             }
                         }
                     }
+                    Self::fail_node(node, segs, "expected float".into(), "E4001", diags);
                     None
                 }
-                if let Some(leaf) = route(&leaves, &entry_map) {
-                    return validate_fast(raw, &leaf, segs, diags);
+                FastPrimKind::Bool => match raw {
+                    serde_json::Value::Bool(b) => Some(serde_json::Value::Bool(*b)),
+                    _ => {
+                        Self::fail_node(node, segs, "expected bool".into(), "E4001", diags);
+                        None
+                    }
+                },
+                FastPrimKind::String => match raw {
+                    serde_json::Value::String(s) => Some(serde_json::Value::String(s.clone())),
+                    _ => {
+                        Self::fail_node(node, segs, "expected string".into(), "E4001", diags);
+                        None
+                    }
+                },
+                FastPrimKind::Null => match raw {
+                    serde_json::Value::Null => Some(serde_json::Value::Null),
+                    _ => {
+                        Self::fail_node(node, segs, "expected null".into(), "E4001", diags);
+                        None
+                    }
+                },
+                FastPrimKind::Other(other) => {
+                    Self::fail_node(node, segs, format!("expected {other:?}"), "E4001", diags);
+                    None
                 }
-                return fast_fail(
-                    rt,
-                    segs,
-                    "no union arm matches discriminant".into(),
-                    "E4001",
-                    diags,
+            },
+            FastNodeKind::Lit { val, fail_msg } => {
+                if serde_lit_eq(raw, val) {
+                    if let FastLitVal::Float(a) = val {
+                        let nf = if *a == 0.0 { 0.0 } else { *a };
+                        if let Some(num) = serde_json::Number::from_f64(nf) {
+                            return Some(serde_json::Value::Number(num));
+                        }
+                    }
+                    Some(raw.clone())
+                } else {
+                    Self::fail_node(node, segs, fail_msg.clone(), "E4001", diags);
+                    None
+                }
+            }
+            FastNodeKind::RangeInt {
+                lo,
+                hi,
+                lo_i64,
+                hi_i64,
+                excl,
+                fail_msg,
+            } => {
+                let serde_json::Value::Number(n) = raw else {
+                    Self::fail_node(node, segs, "expected int in range".into(), "E4001", diags);
+                    return None;
+                };
+                let ok = if let Some(iv) = n.as_i64() {
+                    if let (Some(li), Some(hi_val)) = (lo_i64, hi_i64) {
+                        iv >= *li && if *excl { iv < *hi_val } else { iv <= *hi_val }
+                    } else {
+                        let bv = BigInt::from(iv);
+                        bv >= *lo && if *excl { bv < *hi } else { bv <= *hi }
+                    }
+                } else if let Some(u) = n.as_u64() {
+                    let bv = BigInt::from(u);
+                    bv >= *lo && if *excl { bv < *hi } else { bv <= *hi }
+                } else {
+                    Self::fail_node(node, segs, "expected int in range".into(), "E4001", diags);
+                    return None;
+                };
+                if ok {
+                    Some(raw.clone())
+                } else {
+                    Self::fail_node(node, segs, fail_msg.clone(), "E4001", diags);
+                    None
+                }
+            }
+            FastNodeKind::RangeFloat {
+                lo,
+                hi,
+                excl,
+                fail_msg,
+            } => {
+                let serde_json::Value::Number(n) = raw else {
+                    Self::fail_node(node, segs, "expected float in range".into(), "E4001", diags);
+                    return None;
+                };
+                let Some(f) = n.as_f64().filter(|f| f.is_finite()) else {
+                    Self::fail_node(node, segs, "expected float in range".into(), "E4001", diags);
+                    return None;
+                };
+                let nv = if f == 0.0 { 0.0 } else { f };
+                let ok_hi = if *excl { nv < *hi } else { nv <= *hi };
+                if nv >= *lo && ok_hi {
+                    Some(
+                        serde_json::Number::from_f64(nv)
+                            .map(serde_json::Value::Number)
+                            .unwrap_or_else(|| raw.clone()),
+                    )
+                } else {
+                    Self::fail_node(node, segs, fail_msg.clone(), "E4001", diags);
+                    None
+                }
+            }
+            FastNodeKind::Pattern { re, fail_msg } => match raw {
+                serde_json::Value::String(s) if re.is_match(s) => Some(raw.clone()),
+                _ => {
+                    Self::fail_node(node, segs, fail_msg.clone(), "E4001", diags);
+                    None
+                }
+            },
+            FastNodeKind::Arr {
+                elem,
+                lo,
+                hi,
+                size_err_hi,
+            } => {
+                let serde_json::Value::Array(items) = raw else {
+                    Self::fail_node(node, segs, "expected array".into(), "E4001", diags);
+                    return None;
+                };
+                if let Some(l) = lo {
+                    let n = items.len() as i64;
+                    let h = hi.unwrap_or(i64::MAX);
+                    if n < *l || n > h {
+                        Self::fail_node(
+                            node,
+                            segs,
+                            format!("array size {n} outside {l}..{size_err_hi}"),
+                            "E4001",
+                            diags,
+                        );
+                        return None;
+                    }
+                }
+                let mut out = Vec::with_capacity(items.len());
+                segs.push(Seg::Idx(0));
+                let depth = segs.len() - 1;
+                for (i, item) in items.iter().enumerate() {
+                    segs[depth] = Seg::Idx(i);
+                    if let Some(v) = self.validate_serde_node(item, *elem, segs, diags) {
+                        out.push(v);
+                    }
+                }
+                segs.pop();
+                Some(serde_json::Value::Array(out))
+            }
+            FastNodeKind::Map { key, val } => {
+                let serde_json::Value::Object(map) = raw else {
+                    Self::fail_node(node, segs, "expected map".into(), "E4001", diags);
+                    return None;
+                };
+                let key_is_any_str = matches!(
+                    self.nodes[*key].kind,
+                    FastNodeKind::Prim(FastPrimKind::String) | FastNodeKind::Any
                 );
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if !key_is_any_str {
+                        let k_sv = serde_json::Value::String(k.clone());
+                        if self.validate_serde_node(&k_sv, *key, segs, diags).is_none() {
+                            continue;
+                        }
+                    }
+                    segs.push(Seg::Key(Rc::from(k.as_str())));
+                    if let Some(mv) = self.validate_serde_node(v, *val, segs, diags) {
+                        out.insert(k.clone(), mv);
+                    }
+                    segs.pop();
+                }
+                Some(serde_json::Value::Object(out))
             }
-            let arms = arms_cell.borrow();
-            for arm in arms.iter() {
-                if fast_kind_matches(raw, arm) {
-                    return validate_fast(raw, arm, segs, diags);
+            FastNodeKind::Rec(rec) => {
+                let serde_json::Value::Object(map) = raw else {
+                    diags.push(FastDiag {
+                        severity: IrSeverity::Error,
+                        id: None,
+                        message: "expected record".into(),
+                        segs: segs.clone(),
+                        code: "E4001".into(),
+                    });
+                    return None;
+                };
+                let mut out = serde_json::Map::with_capacity(map.len());
+                if rec.open {
+                    for (k, v) in map {
+                        if !rec.declared_set.contains(k.as_str()) {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                let mut present_declared = 0usize;
+                for mem in &rec.members {
+                    let Some(raw_v) = map.get(&mem.name) else {
+                        if !mem.optional {
+                            segs.push(Seg::Name(Rc::from(mem.name.as_str())));
+                            diags.push(FastDiag {
+                                severity: IrSeverity::Error,
+                                id: None,
+                                message: format!("required member {} missing", mem.name),
+                                segs: segs.clone(),
+                                code: "E4002".into(),
+                            });
+                            segs.pop();
+                        }
+                        continue;
+                    };
+                    present_declared += 1;
+                    segs.push(Seg::Name(Rc::from(mem.name.as_str())));
+                    let res_v = if mem.plans.len() == 1 {
+                        self.validate_serde_node(raw_v, mem.plans[0], segs, diags)
+                    } else {
+                        let mut cur = raw_v.clone();
+                        let mut ok = true;
+                        for &p in &mem.plans {
+                            if let Some(v) = self.validate_serde_node(&cur, p, segs, diags) {
+                                cur = v;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok.then_some(cur)
+                    };
+                    segs.pop();
+                    if let Some(v) = res_v {
+                        out.insert(mem.name.clone(), v);
+                    }
+                }
+                if !rec.open && map.len() != present_declared {
+                    for (k, _) in map {
+                        if !rec.declared_set.contains(k.as_str()) {
+                            segs.push(Seg::Name(Rc::from(k.as_str())));
+                            diags.push(FastDiag {
+                                severity: IrSeverity::Error,
+                                id: None,
+                                message: format!(
+                                    "undeclared member {k} on closed record{}",
+                                    rec.closed_suffix
+                                ),
+                                segs: segs.clone(),
+                                code: "E4003".into(),
+                            });
+                            segs.pop();
+                        }
+                    }
+                }
+                Some(serde_json::Value::Object(out))
+            }
+            FastNodeKind::Union {
+                arms,
+                leaves,
+                top_disc_names,
+                single_disc,
+            } => {
+                if let serde_json::Value::Object(map) = raw {
+                    if !leaves.is_empty() {
+                        let hit = if let Some(sd) = single_disc {
+                            Self::route_single_disc_serde(map, sd)
+                        } else {
+                            let leaf_refs: Vec<&FastUnionLeaf> = leaves.iter().collect();
+                            self.route_union_serde(map, &leaf_refs, top_disc_names)
+                        };
+                        if let Some(hit) = hit {
+                            return self.validate_serde_node(raw, hit, segs, diags);
+                        }
+                        Self::fail_node(
+                            node,
+                            segs,
+                            "no union arm matches discriminant".into(),
+                            "E4001",
+                            diags,
+                        );
+                        return None;
+                    }
+                }
+                for &arm in arms {
+                    if self.check_serde_kind_matches(raw, arm) {
+                        return self.validate_serde_node(raw, arm, segs, diags);
+                    }
+                }
+                Self::fail_node(node, segs, "no union arm matches".into(), "E4001", diags);
+                None
+            }
+            FastNodeKind::Isect(arms) => {
+                let mut out = raw.clone();
+                for &arm in arms {
+                    out = self.validate_serde_node(raw, arm, segs, diags)?;
+                }
+                Some(out)
+            }
+            FastNodeKind::Any => Some(raw.clone()),
+            FastNodeKind::Other => {
+                Self::fail_node(node, segs, "unsupported fast type".into(), "E4001", diags);
+                None
+            }
+        }
+    }
+
+    fn validate_serde(
+        &self,
+        raw: &serde_json::Value,
+        diags: &mut Vec<FastDiag>,
+    ) -> Option<serde_json::Value> {
+        let mut segs = Vec::with_capacity(8);
+        self.validate_serde_node(raw, self.root, &mut segs, diags)
+    }
+}
+
+fn fast_diags_to_issues(
+    mut fast_diags: Vec<FastDiag>,
+) -> (Vec<SchemaIssue>, Vec<SchemaIssue>, bool) {
+    if fast_diags.is_empty() {
+        return (Vec::new(), Vec::new(), false);
+    }
+    if fast_diags.len() > 1 {
+        fast_diags.sort_by(|a, b| {
+            cmp_path(&a.segs, &b.segs).then_with(|| {
+                a.id.as_deref()
+                    .unwrap_or("")
+                    .cmp(b.id.as_deref().unwrap_or(""))
+            })
+        });
+    }
+    let root_seg = Seg::Name(Rc::from("$"));
+    let mut issues = Vec::with_capacity(fast_diags.len());
+    let mut has_error = false;
+    let mut warn_count = 0usize;
+    for d in fast_diags {
+        if d.severity == IrSeverity::Error {
+            has_error = true;
+        } else {
+            warn_count += 1;
+        }
+        let path: Vec<PathSeg> = d
+            .segs
+            .iter()
+            .map(|s| match s {
+                Seg::Idx(i) => PathSeg::Index(*i),
+                Seg::Name(n) | Seg::Key(n) => PathSeg::Key(n.to_string()),
+            })
+            .collect();
+        let decl_path = if d.segs.is_empty() {
+            "$".to_string()
+        } else {
+            path_str_iter(std::iter::once(&root_seg).chain(d.segs.iter()), None)
+        };
+        issues.push(SchemaIssue {
+            code: Some(d.code),
+            id: d.id,
+            severity: d.severity,
+            message: d.message,
+            path,
+            decl_path,
+        });
+    }
+    let warnings = if warn_count == 0 {
+        Vec::new()
+    } else if warn_count == issues.len() {
+        issues.clone()
+    } else {
+        issues
+            .iter()
+            .filter(|i| i.severity != IrSeverity::Error)
+            .cloned()
+            .collect()
+    };
+    (issues, warnings, has_error)
+}
+
+// ---------------- CompiledRelPlan (Relational & Constraint Fast Path) ----------------
+
+#[derive(Clone, Copy)]
+enum RelBinOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+}
+
+#[derive(Clone, Copy)]
+enum RelUnOp {
+    Not,
+    Neg,
+}
+
+#[derive(Clone)]
+enum RelLitVal {
+    Null,
+    Bool(bool),
+    Str(String),
+    IntSmall(i64),
+    IntBig(BigInt),
+    Float(f64),
+}
+
+#[derive(Clone)]
+enum RelExpr {
+    Lit(RelLitVal),
+    This,
+    Parent,
+    Root,
+    Key,
+    Path,
+    Slot(usize),
+    Member {
+        x: Box<RelExpr>,
+        name: String,
+        safe: bool,
+    },
+    Tpl {
+        strs: Vec<String>,
+        exprs: Vec<RelExpr>,
+    },
+    If {
+        c: Box<RelExpr>,
+        t: Box<RelExpr>,
+        f: Box<RelExpr>,
+    },
+    Un {
+        op: RelUnOp,
+        x: Box<RelExpr>,
+    },
+    Bin {
+        op: RelBinOp,
+        l: Box<RelExpr>,
+        r: Box<RelExpr>,
+    },
+    RefCount(usize),
+    ArrCount(Box<RelExpr>),
+}
+
+#[derive(Clone)]
+enum RelCompiledDiag {
+    DefaultName(String),
+    Tpl {
+        severity: IrSeverity,
+        strs: Vec<String>,
+        exprs: Vec<RelExpr>,
+    },
+}
+
+#[derive(Clone)]
+struct RelAssertRule {
+    id: String,
+    cond: RelExpr,
+    diag: RelCompiledDiag,
+}
+
+#[derive(Clone)]
+enum RelRule {
+    Assert(RelAssertRule),
+    When {
+        cond: RelExpr,
+        asserts: Vec<RelAssertRule>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelSlotKind {
+    Req,
+    Opt,
+    Dflt,
+    Der,
+}
+
+#[derive(Clone)]
+struct RelSlotDesc {
+    name: String,
+    kind: RelSlotKind,
+    node: usize,
+    dflt_expr: Option<RelExpr>,
+    der_expr: Option<RelExpr>,
+}
+
+#[derive(Clone)]
+struct RelOutboundEdge {
+    slot_idx: usize,
+    edge_idx: usize,
+}
+
+#[derive(Clone)]
+struct RelRecPlan {
+    name: Option<String>,
+    open: bool,
+    closed_suffix: String,
+    slot_by_name: FxHashMap<String, usize>,
+    slots: Vec<RelSlotDesc>,
+    dflt_indices: Vec<usize>,
+    der_indices: Vec<usize>,
+    rules: Vec<RelRule>,
+    outbound_edges: Vec<RelOutboundEdge>,
+    has_container_slots: bool,
+}
+
+#[derive(Clone)]
+enum RelNodeKind {
+    Leaf(usize),
+    Ref {
+        allowed_recs: Vec<bool>,
+    },
+    Arr {
+        elem: usize,
+        lo: Option<i64>,
+        hi: Option<i64>,
+        size_err_hi: i64,
+    },
+    Map {
+        key_leaf: usize,
+        val: usize,
+    },
+    Rec(usize),
+}
+
+#[derive(Clone)]
+struct RelNode {
+    kind: RelNodeKind,
+    tail: Option<FastTail>,
+}
+
+struct CompiledRelPlan {
+    leaf_plan: CompiledFastPlan,
+    nodes: Vec<RelNode>,
+    root: usize,
+    recs: Vec<RelRecPlan>,
+    num_edges: usize,
+    any_rec_has_behavior: bool,
+}
+
+struct RelCompiler {
+    leaf_compiler: FastCompiler,
+    nodes: Vec<RelNode>,
+    recs: Vec<RelRecPlan>,
+    rec_rts: Vec<RT>,
+    rec_memo: FxHashMap<usize, usize>,
+    ref_fixups: Vec<(usize, RT)>,
+    edge_index_map: FxHashMap<(String, String), usize>,
+}
+
+fn compile_rel_template(
+    parts: &[TPart],
+    rec: &RelRecPlan,
+    allow_referrers: bool,
+    edge_index_map: &mut FxHashMap<(String, String), usize>,
+    locals: &FxHashMap<String, RelExpr>,
+) -> Option<(Vec<String>, Vec<RelExpr>)> {
+    let mut strs = Vec::new();
+    let mut exprs = Vec::new();
+    let mut acc = String::new();
+    for p in parts {
+        match p {
+            TPart::Text(s) => acc.push_str(s),
+            TPart::Expr(ex) => {
+                let ce = compile_rel_expr(ex, rec, allow_referrers, edge_index_map, locals)?;
+                strs.push(std::mem::take(&mut acc));
+                exprs.push(ce);
+            }
+        }
+    }
+    strs.push(acc);
+    Some((strs, exprs))
+}
+
+fn compile_rel_expr(
+    e: &AstExpr,
+    rec: &RelRecPlan,
+    allow_referrers: bool,
+    edge_index_map: &mut FxHashMap<(String, String), usize>,
+    locals: &FxHashMap<String, RelExpr>,
+) -> Option<RelExpr> {
+    match e {
+        AstExpr::Lit(v) => match v {
+            Value::Null => Some(RelExpr::Lit(RelLitVal::Null)),
+            Value::Bool(b) => Some(RelExpr::Lit(RelLitVal::Bool(*b))),
+            Value::Str(s) => Some(RelExpr::Lit(RelLitVal::Str(s.to_string()))),
+            Value::Int(n) => {
+                let lit = match n {
+                    Num::Small(i) => RelLitVal::IntSmall(*i),
+                    Num::Big(b) => match i64::try_from(b.as_ref()) {
+                        Ok(i) => RelLitVal::IntSmall(i),
+                        Err(_) => RelLitVal::IntBig(b.as_ref().clone()),
+                    },
+                };
+                Some(RelExpr::Lit(lit))
+            }
+            Value::Float(f) if f.is_finite() => {
+                Some(RelExpr::Lit(RelLitVal::Float(if *f == 0.0 {
+                    0.0
+                } else {
+                    *f
+                })))
+            }
+            _ => None,
+        },
+        AstExpr::Name(nm) => {
+            if let Some(loc) = locals.get(nm.as_str()) {
+                return Some(loc.clone());
+            }
+            rec.slot_by_name.get(nm.as_str()).map(|&i| RelExpr::Slot(i))
+        }
+        AstExpr::Ctx(nm) => match nm.as_str() {
+            "$this" => Some(RelExpr::This),
+            "$parent" => Some(RelExpr::Parent),
+            "$root" => Some(RelExpr::Root),
+            "$key" => Some(RelExpr::Key),
+            "$path" => Some(RelExpr::Path),
+            _ => None,
+        },
+        AstExpr::Paren(x) => compile_rel_expr(x, rec, allow_referrers, edge_index_map, locals),
+        AstExpr::Template(parts) => {
+            let (strs, exprs) =
+                compile_rel_template(parts, rec, allow_referrers, edge_index_map, locals)?;
+            Some(RelExpr::Tpl { strs, exprs })
+        }
+        AstExpr::If { c, t, f } => Some(RelExpr::If {
+            c: Box::new(compile_rel_expr(
+                c,
+                rec,
+                allow_referrers,
+                edge_index_map,
+                locals,
+            )?),
+            t: Box::new(compile_rel_expr(
+                t,
+                rec,
+                allow_referrers,
+                edge_index_map,
+                locals,
+            )?),
+            f: Box::new(compile_rel_expr(
+                f,
+                rec,
+                allow_referrers,
+                edge_index_map,
+                locals,
+            )?),
+        }),
+        AstExpr::Un { op, x } => {
+            let uop = match op.as_str() {
+                "!" => RelUnOp::Not,
+                "-" => RelUnOp::Neg,
+                _ => return None,
+            };
+            let cx = compile_rel_expr(x, rec, allow_referrers, edge_index_map, locals)?;
+            Some(RelExpr::Un {
+                op: uop,
+                x: Box::new(cx),
+            })
+        }
+        AstExpr::Bin { op, l, r } => {
+            if op == "|>" {
+                let call_expr = match &**r {
+                    AstExpr::Call { fun, args } => {
+                        let mut next_args = Vec::with_capacity(args.len() + 1);
+                        next_args.push(l.clone());
+                        next_args.extend(args.iter().cloned());
+                        AstExpr::Call {
+                            fun: fun.clone(),
+                            args: next_args,
+                        }
+                    }
+                    _ => AstExpr::Call {
+                        fun: r.clone(),
+                        args: vec![l.clone()],
+                    },
+                };
+                return compile_rel_expr(&call_expr, rec, allow_referrers, edge_index_map, locals);
+            }
+            let bop = match op.as_str() {
+                "==" => RelBinOp::Eq,
+                "!=" => RelBinOp::Ne,
+                "<" => RelBinOp::Lt,
+                "<=" => RelBinOp::Le,
+                ">" => RelBinOp::Gt,
+                ">=" => RelBinOp::Ge,
+                "+" => RelBinOp::Add,
+                "-" => RelBinOp::Sub,
+                "*" => RelBinOp::Mul,
+                "&&" => RelBinOp::And,
+                "||" => RelBinOp::Or,
+                _ => return None,
+            };
+            let cl = compile_rel_expr(l, rec, allow_referrers, edge_index_map, locals)?;
+            let cr = compile_rel_expr(r, rec, allow_referrers, edge_index_map, locals)?;
+            Some(RelExpr::Bin {
+                op: bop,
+                l: Box::new(cl),
+                r: Box::new(cr),
+            })
+        }
+        AstExpr::Member { x, name, safe } => {
+            let cx = compile_rel_expr(x, rec, allow_referrers, edge_index_map, locals)?;
+            Some(RelExpr::Member {
+                x: Box::new(cx),
+                name: name.clone(),
+                safe: *safe,
+            })
+        }
+        AstExpr::Call { fun, args } => {
+            let is_std_array_count = match &**fun {
+                AstExpr::Member {
+                    x: fun_obj,
+                    name,
+                    safe: false,
+                } if name == "count" => match &**fun_obj {
+                    AstExpr::Member {
+                        x: root_nm,
+                        name: arr_nm,
+                        safe: false,
+                    } if arr_nm == "array" => matches!(&**root_nm, AstExpr::Name(s) if s == "std"),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if is_std_array_count && args.len() == 1 {
+                match &*args[0] {
+                    AstExpr::Referrers { ty, member } => {
+                        if !allow_referrers {
+                            return None;
+                        }
+                        let next_idx = edge_index_map.len();
+                        let idx = *edge_index_map
+                            .entry((ty.clone(), member.clone()))
+                            .or_insert(next_idx);
+                        return Some(RelExpr::RefCount(idx));
+                    }
+                    arg0 => {
+                        let arr =
+                            compile_rel_expr(arg0, rec, allow_referrers, edge_index_map, locals)?;
+                        return Some(RelExpr::ArrCount(Box::new(arr)));
+                    }
                 }
             }
-            fast_fail(rt, segs, "no union arm matches".into(), "E4001", diags)
+            None
         }
-        RTk::IsectN(arms) => {
-            let mut out = raw.clone();
-            for arm in arms {
-                out = validate_fast(raw, arm, segs, diags)?;
-            }
-            Ok(out)
-        }
-        RTk::Any => Ok(raw.clone()),
-        _ => fast_fail(rt, segs, "unsupported fast type".into(), "E4001", diags),
+        _ => None,
     }
+}
+
+fn rel_contains_ref(nodes: &[RelNode], node_idx: usize) -> bool {
+    match &nodes[node_idx].kind {
+        RelNodeKind::Ref { .. } => true,
+        RelNodeKind::Arr { elem, .. } => rel_contains_ref(nodes, *elem),
+        RelNodeKind::Map { val, .. } => rel_contains_ref(nodes, *val),
+        RelNodeKind::Leaf(_) | RelNodeKind::Rec(_) => false,
+    }
+}
+
+impl RelCompiler {
+    fn compile_node(&mut self, env: &Rc<Env>, rt: &RT) -> Option<usize> {
+        let tail_opt = rt.tail.borrow().clone();
+        match &rt.k {
+            RTk::Prim(_) | RTk::Lit(_) | RTk::Range { .. } | RTk::Pattern { .. } => {
+                if matches!(tail_opt, Some(Tail::Ref { .. })) {
+                    return None;
+                }
+                let leaf_idx = self.leaf_compiler.compile_node(rt);
+                if matches!(self.leaf_compiler.nodes[leaf_idx].kind, FastNodeKind::Other) {
+                    return None;
+                }
+                let idx = self.nodes.len();
+                self.nodes.push(RelNode {
+                    kind: RelNodeKind::Leaf(leaf_idx),
+                    tail: None,
+                });
+                Some(idx)
+            }
+            RTk::Ref(target_rt) => {
+                if !matches!(target_rt.k, RTk::Rec(_)) || matches!(tail_opt, Some(Tail::Ref { .. }))
+                {
+                    return None;
+                }
+                let tail = extract_fast_tail(rt);
+                let idx = self.nodes.len();
+                self.nodes.push(RelNode {
+                    kind: RelNodeKind::Ref {
+                        allowed_recs: Vec::new(),
+                    },
+                    tail,
+                });
+                self.ref_fixups.push((idx, target_rt.clone()));
+                Some(idx)
+            }
+            RTk::Arr { elem, lo, hi } => {
+                if matches!(tail_opt, Some(Tail::Ref { .. })) {
+                    return None;
+                }
+                let tail = extract_fast_tail(rt);
+                let elem_idx = self.compile_node(env, elem)?;
+                let idx = self.nodes.len();
+                self.nodes.push(RelNode {
+                    kind: RelNodeKind::Arr {
+                        elem: elem_idx,
+                        lo: *lo,
+                        hi: *hi,
+                        size_err_hi: hi.unwrap_or(i64::MAX),
+                    },
+                    tail,
+                });
+                Some(idx)
+            }
+            RTk::Map { key, val } => {
+                if matches!(tail_opt, Some(Tail::Ref { .. })) {
+                    return None;
+                }
+                if !matches!(key.k, RTk::Prim(_) | RTk::Lit(_) | RTk::Pattern { .. }) {
+                    return None;
+                }
+                let tail = extract_fast_tail(rt);
+                let key_leaf = self.leaf_compiler.compile_node(key);
+                if matches!(self.leaf_compiler.nodes[key_leaf].kind, FastNodeKind::Other) {
+                    return None;
+                }
+                let val_idx = self.compile_node(env, val)?;
+                let idx = self.nodes.len();
+                self.nodes.push(RelNode {
+                    kind: RelNodeKind::Map {
+                        key_leaf,
+                        val: val_idx,
+                    },
+                    tail,
+                });
+                Some(idx)
+            }
+            RTk::Rec(rec) => {
+                if !rec.ctx_decls.borrow().is_empty() {
+                    return None;
+                }
+                let ptr = Rc::as_ptr(rt) as usize;
+                if let Some(&rec_id) = self.rec_memo.get(&ptr) {
+                    let idx = self.nodes.len();
+                    self.nodes.push(RelNode {
+                        kind: RelNodeKind::Rec(rec_id),
+                        tail: None,
+                    });
+                    return Some(idx);
+                }
+                let rec_name = rt.name.borrow().clone();
+                let closed_suffix = rec_name
+                    .as_ref()
+                    .map(|nm| format!(" {nm}"))
+                    .unwrap_or_default();
+                let rec_id = self.recs.len();
+                self.rec_memo.insert(ptr, rec_id);
+                self.rec_rts.push(rt.clone());
+                self.recs.push(RelRecPlan {
+                    name: rec_name.clone(),
+                    open: rec.open.get(),
+                    closed_suffix: closed_suffix.clone(),
+                    slot_by_name: FxHashMap::default(),
+                    slots: Vec::new(),
+                    dflt_indices: Vec::new(),
+                    der_indices: Vec::new(),
+                    rules: Vec::new(),
+                    outbound_edges: Vec::new(),
+                    has_container_slots: false,
+                });
+
+                let members_ref = rec.members.borrow().clone();
+                let mut slots = Vec::with_capacity(members_ref.len());
+                let mut slot_by_name = FxHashMap::default();
+                slot_by_name.reserve(members_ref.len());
+                let mut dflt_indices = Vec::new();
+                let mut der_indices = Vec::new();
+                let mut has_container_slots = false;
+
+                for m in members_ref.iter() {
+                    if m.hidden || m.conj.as_ref().is_some_and(|c| c.len() > 1) {
+                        return None;
+                    }
+                    let mem_rt = m.ty.as_ref()?;
+                    let skind = match m.kind {
+                        MKind::Req => RelSlotKind::Req,
+                        MKind::Opt => RelSlotKind::Opt,
+                        MKind::Dflt => {
+                            if matches!(mem_rt.k, RTk::Ref(_)) {
+                                return None;
+                            }
+                            RelSlotKind::Dflt
+                        }
+                        MKind::Der => {
+                            if !matches!(
+                                mem_rt.k,
+                                RTk::Prim(_)
+                                    | RTk::Lit(_)
+                                    | RTk::Range { .. }
+                                    | RTk::Pattern { .. }
+                            ) {
+                                return None;
+                            }
+                            RelSlotKind::Der
+                        }
+                    };
+                    let mem_node = self.compile_node(env, mem_rt)?;
+                    if matches!(
+                        self.nodes[mem_node].kind,
+                        RelNodeKind::Rec(_) | RelNodeKind::Arr { .. } | RelNodeKind::Map { .. }
+                    ) {
+                        has_container_slots = true;
+                    }
+                    let idx = slots.len();
+                    slot_by_name.insert(m.name.clone(), idx);
+                    slots.push(RelSlotDesc {
+                        name: m.name.clone(),
+                        kind: skind,
+                        node: mem_node,
+                        dflt_expr: None,
+                        der_expr: None,
+                    });
+                    if skind == RelSlotKind::Dflt {
+                        dflt_indices.push(idx);
+                    } else if skind == RelSlotKind::Der {
+                        der_indices.push(idx);
+                    }
+                }
+
+                let mut rec_plan = RelRecPlan {
+                    name: rec_name.clone(),
+                    open: rec.open.get(),
+                    closed_suffix,
+                    slot_by_name,
+                    slots,
+                    dflt_indices,
+                    der_indices,
+                    rules: Vec::new(),
+                    outbound_edges: Vec::new(),
+                    has_container_slots,
+                };
+
+                let empty_locals = FxHashMap::default();
+                for (i, m) in members_ref.iter().enumerate() {
+                    if m.kind == MKind::Dflt {
+                        let ex = m.dflt.as_ref()?;
+                        let ce = compile_rel_expr(
+                            ex,
+                            &rec_plan,
+                            false,
+                            &mut self.edge_index_map,
+                            &empty_locals,
+                        )?;
+                        rec_plan.slots[i].dflt_expr = Some(ce);
+                    } else if m.kind == MKind::Der {
+                        let ex = m.expr.as_ref()?;
+                        let ce = compile_rel_expr(
+                            ex,
+                            &rec_plan,
+                            false,
+                            &mut self.edge_index_map,
+                            &empty_locals,
+                        )?;
+                        rec_plan.slots[i].der_expr = Some(ce);
+                    }
+                }
+
+                let compile_assert = |a_name: &str,
+                                      a_cond: &AstExpr,
+                                      a_tail: Option<&Tail>,
+                                      origin: Option<&str>,
+                                      menv: Option<&Rc<Env>>,
+                                      edge_map: &mut FxHashMap<(String, String), usize>|
+                 -> Option<RelAssertRule> {
+                    let prefix = origin.or(rec_name.as_deref())?;
+                    let cond = compile_rel_expr(a_cond, &rec_plan, true, edge_map, &empty_locals)?;
+                    let diag = match a_tail {
+                        None => RelCompiledDiag::DefaultName(a_name.to_string()),
+                        Some(Tail::Inline { severity, template }) => {
+                            let sev = IrSeverity::parse_str(severity)?;
+                            let (strs, exprs) = compile_rel_template(
+                                template,
+                                &rec_plan,
+                                true,
+                                edge_map,
+                                &empty_locals,
+                            )?;
+                            RelCompiledDiag::Tpl {
+                                severity: sev,
+                                strs,
+                                exprs,
+                            }
+                        }
+                        Some(Tail::Ref {
+                            name: diag_nm,
+                            args,
+                        }) => {
+                            let target_env = menv.unwrap_or(env);
+                            let diags_ref = target_env.diags.borrow();
+                            let def = diags_ref.get(diag_nm.as_str())?;
+                            if def.params.len() != args.len() {
+                                return None;
+                            }
+                            let mut param_locals = FxHashMap::default();
+                            param_locals.reserve(def.params.len());
+                            for (pi, param) in def.params.iter().enumerate() {
+                                let arg_ex = compile_rel_expr(
+                                    &args[pi],
+                                    &rec_plan,
+                                    true,
+                                    edge_map,
+                                    &empty_locals,
+                                )?;
+                                param_locals.insert(param.name.clone(), arg_ex);
+                            }
+                            let sev = IrSeverity::parse_str(&def.severity)?;
+                            let (strs, exprs) = compile_rel_template(
+                                &def.template,
+                                &rec_plan,
+                                true,
+                                edge_map,
+                                &param_locals,
+                            )?;
+                            RelCompiledDiag::Tpl {
+                                severity: sev,
+                                strs,
+                                exprs,
+                            }
+                        }
+                    };
+                    Some(RelAssertRule {
+                        id: format!("{prefix}.{a_name}"),
+                        cond,
+                        diag,
+                    })
+                };
+
+                let asserts_ref = rec.asserts.borrow();
+                let mut rules = Vec::with_capacity(asserts_ref.len());
+                for a in asserts_ref.iter() {
+                    if !a.when {
+                        let r = compile_assert(
+                            &a.name,
+                            &a.cond,
+                            a.tail.as_ref(),
+                            a.origin.as_deref(),
+                            a.menv.as_ref(),
+                            &mut self.edge_index_map,
+                        )?;
+                        rules.push(RelRule::Assert(r));
+                    } else {
+                        let cond = compile_rel_expr(
+                            &a.cond,
+                            &rec_plan,
+                            true,
+                            &mut self.edge_index_map,
+                            &empty_locals,
+                        )?;
+                        let mut inner = Vec::with_capacity(a.body.len());
+                        for b in &a.body {
+                            let MemberAst::Assert {
+                                name,
+                                cond: b_cond,
+                                tail,
+                                ..
+                            } = b
+                            else {
+                                return None;
+                            };
+                            inner.push(compile_assert(
+                                name,
+                                b_cond,
+                                tail.as_ref(),
+                                a.origin.as_deref(),
+                                a.menv.as_ref(),
+                                &mut self.edge_index_map,
+                            )?);
+                        }
+                        rules.push(RelRule::When {
+                            cond,
+                            asserts: inner,
+                        });
+                    }
+                }
+                rec_plan.rules = rules;
+
+                self.recs[rec_id] = rec_plan;
+                let idx = self.nodes.len();
+                self.nodes.push(RelNode {
+                    kind: RelNodeKind::Rec(rec_id),
+                    tail: None,
+                });
+                Some(idx)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn compile_rel_plan(model: &CompiledModel) -> Option<CompiledRelPlan> {
+    if model.envelope().modules.len() != 1 {
+        return None;
+    }
+    let env = model.linked_entry_env();
+    if !env.roots.borrow().borrow().is_empty()
+        || !env.consts.borrow().is_empty()
+        || !env.funcs.borrow().is_empty()
+        || !env.outputs.borrow().is_empty()
+        || env.inputs.borrow().len() != 1
+    {
+        return None;
+    }
+    let root_rt = model.resolve_input_rt("__value")?;
+    let mut compiler = RelCompiler {
+        leaf_compiler: FastCompiler {
+            nodes: Vec::new(),
+            seen: FxHashMap::default(),
+        },
+        nodes: Vec::new(),
+        recs: Vec::new(),
+        rec_rts: Vec::new(),
+        rec_memo: FxHashMap::default(),
+        ref_fixups: Vec::new(),
+        edge_index_map: FxHashMap::default(),
+    };
+    let root = compiler.compile_node(env, &root_rt)?;
+    if matches!(compiler.nodes[root].kind, RelNodeKind::Ref { .. }) {
+        return None;
+    }
+    for (node_idx, target_rt) in compiler.ref_fixups {
+        let allowed_recs: Vec<bool> = compiler
+            .rec_rts
+            .iter()
+            .map(|rec_rt| subsumes(env, rec_rt, &target_rt))
+            .collect();
+        if let RelNodeKind::Ref { allowed_recs: slot } = &mut compiler.nodes[node_idx].kind {
+            *slot = allowed_recs;
+        }
+    }
+    for ((type_name, member), edge_idx) in &compiler.edge_index_map {
+        for rec in &mut compiler.recs {
+            if rec.name.as_deref() != Some(type_name.as_str()) {
+                continue;
+            }
+            let Some(&s_idx) = rec.slot_by_name.get(member.as_str()) else {
+                continue;
+            };
+            let s_node = rec.slots[s_idx].node;
+            if matches!(compiler.nodes[s_node].kind, RelNodeKind::Ref { .. }) {
+                rec.outbound_edges.push(RelOutboundEdge {
+                    slot_idx: s_idx,
+                    edge_idx: *edge_idx,
+                });
+            } else if rel_contains_ref(&compiler.nodes, s_node) {
+                return None;
+            }
+        }
+    }
+    let any_rec_has_behavior = compiler
+        .recs
+        .iter()
+        .any(|r| !r.rules.is_empty() || !r.der_indices.is_empty() || !r.dflt_indices.is_empty());
+    Some(CompiledRelPlan {
+        leaf_plan: CompiledFastPlan {
+            nodes: compiler.leaf_compiler.nodes,
+            root: 0,
+        },
+        nodes: compiler.nodes,
+        root,
+        recs: compiler.recs,
+        num_edges: compiler.edge_index_map.len(),
+        any_rec_has_behavior,
+    })
+}
+
+#[derive(Clone)]
+enum RelVal<'a> {
+    Absent,
+    UnforcedDflt,
+    UnforcedDer,
+    Forcing,
+    Taint,
+    Null,
+    Bool(bool),
+    IntSmall(i64),
+    IntBig(BigInt),
+    Float(f64),
+    Str(Cow<'a, str>),
+    Ref {
+        target_inst: usize,
+        raw_str: Cow<'a, str>,
+    },
+    Rec(usize),
+    Arr(usize),
+    Map(usize),
+}
+
+#[derive(Clone, Copy)]
+enum RelContainerRef {
+    Scalar,
+    Rec(usize),
+    Arr(usize),
+    Map(usize),
+}
+
+#[derive(Clone, Copy)]
+enum RelSegRef<'a> {
+    Name(&'a str),
+    Idx(usize),
+    Key(&'a str),
+}
+
+#[derive(Clone, Copy)]
+enum RelInputRef<'a> {
+    Core(&'a CoreValue),
+    #[cfg(feature = "serde")]
+    Serde(&'a serde_json::Value),
+}
+
+enum RelRecOrderEntry<'a> {
+    Slot(usize),
+    Extra(&'a str, RelInputRef<'a>),
+}
+
+struct RelRecInst<'a> {
+    rec_id: usize,
+    parent: Option<RelContainerRef>,
+    own_seg: Option<RelSegRef<'a>>,
+    slots: Vec<RelVal<'a>>,
+    slot_containers: Vec<Option<RelContainerRef>>,
+    input_order: Vec<RelRecOrderEntry<'a>>,
+    supplied_mask: Vec<bool>,
+    open_extra_keys: FxHashSet<&'a str>,
+}
+
+struct RelArrInst<'a> {
+    parent: Option<RelContainerRef>,
+    own_seg: Option<RelSegRef<'a>>,
+    items: Vec<Option<RelContainerRef>>,
+    vals: Vec<RelVal<'a>>,
+}
+
+struct RelMapInst<'a> {
+    parent: Option<RelContainerRef>,
+    own_seg: Option<RelSegRef<'a>>,
+    entries_map: FxHashMap<&'a str, RelContainerRef>,
+    vals: Vec<(&'a str, RelVal<'a>)>,
+}
+
+enum RelPendingTarget {
+    Slot { inst_id: usize, slot_idx: usize },
+    Arr { arr_id: usize, arr_idx: usize },
+    Map { map_id: usize, map_pos: usize },
+}
+
+struct RelPendingRef<'a, 'p> {
+    target: RelPendingTarget,
+    raw_str: &'a str,
+    tail: Option<&'p FastTail>,
+    allowed_recs: &'p [bool],
+    container: RelContainerRef,
+    own_seg: RelSegRef<'a>,
+}
+
+enum RelPathRes {
+    Found(usize),
+    Dangling,
+    Fallback,
+}
+
+enum RelWalkCur {
+    Rec(usize),
+    Arr(usize),
+    Map(usize),
+    Scalar,
+}
+
+struct RelExecState<'a, 'p: 'a> {
+    plan: &'p CompiledRelPlan,
+    diags: Vec<FastDiag>,
+    instances: Vec<RelRecInst<'a>>,
+    arrs: Vec<RelArrInst<'a>>,
+    maps: Vec<RelMapInst<'a>>,
+    pending_refs: Vec<RelPendingRef<'a, 'p>>,
+    edge_counts: Vec<usize>,
+    root_container: Option<RelContainerRef>,
+    fallback_needed: bool,
+    need_output: bool,
+}
+
+impl<'a, 'p: 'a> RelExecState<'a, 'p> {
+    fn new(plan: &'p CompiledRelPlan, need_output: bool) -> Self {
+        Self {
+            plan,
+            diags: Vec::new(),
+            instances: Vec::new(),
+            arrs: Vec::new(),
+            maps: Vec::new(),
+            pending_refs: Vec::new(),
+            edge_counts: Vec::new(),
+            root_container: None,
+            fallback_needed: false,
+            need_output,
+        }
+    }
+
+    fn copy_rel_segs(
+        &self,
+        container: Option<RelContainerRef>,
+        extra: Option<RelSegRef<'a>>,
+    ) -> Vec<Seg> {
+        let mut rev = Vec::with_capacity(6);
+        if let Some(ex) = extra {
+            rev.push(match ex {
+                RelSegRef::Name(s) => Seg::Name(Rc::from(s)),
+                RelSegRef::Key(s) => Seg::Key(Rc::from(s)),
+                RelSegRef::Idx(i) => Seg::Idx(i),
+            });
+        }
+        let mut cur = container;
+        while let Some(c) = cur {
+            let (parent, own_seg) = match c {
+                RelContainerRef::Scalar => break,
+                RelContainerRef::Rec(id) => (self.instances[id].parent, self.instances[id].own_seg),
+                RelContainerRef::Arr(id) => (self.arrs[id].parent, self.arrs[id].own_seg),
+                RelContainerRef::Map(id) => (self.maps[id].parent, self.maps[id].own_seg),
+            };
+            if let Some(os) = own_seg {
+                rev.push(match os {
+                    RelSegRef::Name(s) => Seg::Name(Rc::from(s)),
+                    RelSegRef::Key(s) => Seg::Key(Rc::from(s)),
+                    RelSegRef::Idx(i) => Seg::Idx(i),
+                });
+            }
+            cur = parent;
+        }
+        rev.reverse();
+        rev
+    }
+
+    fn push_rel_fail(
+        &mut self,
+        tail: Option<&FastTail>,
+        container: Option<RelContainerRef>,
+        extra: Option<RelSegRef<'a>>,
+        msg: String,
+        code: &'static str,
+    ) {
+        let segs = self.copy_rel_segs(container, extra);
+        if let Some(t) = tail {
+            self.diags.push(FastDiag {
+                severity: IrSeverity::Error,
+                id: t.id.clone(),
+                message: t.message.clone(),
+                segs,
+                code: "E4001".into(),
+            });
+        } else {
+            self.diags.push(FastDiag {
+                severity: IrSeverity::Error,
+                id: None,
+                message: msg,
+                segs,
+                code: code.to_string(),
+            });
+        }
+    }
+
+    fn bind_node_core(
+        &mut self,
+        raw: &'a CoreValue,
+        node_idx: usize,
+        parent: Option<RelContainerRef>,
+        own_seg: Option<RelSegRef<'a>>,
+    ) -> (RelVal<'a>, Option<RelContainerRef>) {
+        if self.fallback_needed {
+            return (RelVal::Taint, None);
+        }
+        let node = &self.plan.nodes[node_idx];
+        match &node.kind {
+            RelNodeKind::Leaf(leaf_idx) => self.bind_leaf_core(raw, *leaf_idx, parent, own_seg),
+            RelNodeKind::Ref { .. } => {
+                if let CoreValue::Str(s) = raw {
+                    (RelVal::Str(Cow::Borrowed(s.as_str())), None)
+                } else {
+                    self.push_rel_fail(
+                        node.tail.as_ref(),
+                        parent,
+                        own_seg,
+                        "expected reference path".into(),
+                        "E4001",
+                    );
+                    (RelVal::Taint, None)
+                }
+            }
+            RelNodeKind::Arr {
+                elem,
+                lo,
+                hi,
+                size_err_hi,
+            } => {
+                let CoreValue::Array(items) = raw else {
+                    self.push_rel_fail(
+                        node.tail.as_ref(),
+                        parent,
+                        own_seg,
+                        "expected array".into(),
+                        "E4001",
+                    );
+                    return (RelVal::Taint, None);
+                };
+                if let Some(l) = lo {
+                    let n = items.len() as i64;
+                    let h = hi.unwrap_or(i64::MAX);
+                    if n < *l || n > h {
+                        self.push_rel_fail(
+                            node.tail.as_ref(),
+                            parent,
+                            own_seg,
+                            format!("array size {n} outside {l}..{size_err_hi}"),
+                            "E4001",
+                        );
+                        return (RelVal::Taint, None);
+                    }
+                }
+                let arr_id = self.arrs.len();
+                let arr_ref = RelContainerRef::Arr(arr_id);
+                let len = items.len();
+                self.arrs.push(RelArrInst {
+                    parent,
+                    own_seg,
+                    items: vec![None; len],
+                    vals: Vec::with_capacity(if self.need_output { len } else { 0 }),
+                });
+                let elem_is_ref = matches!(self.plan.nodes[*elem].kind, RelNodeKind::Ref { .. });
+                for (i, item) in items.iter().enumerate() {
+                    let seg = RelSegRef::Idx(i);
+                    let (rv, rc) = self.bind_node_core(item, *elem, Some(arr_ref), Some(seg));
+                    if self.fallback_needed {
+                        return (RelVal::Taint, None);
+                    }
+                    self.arrs[arr_id].items[i] = rc;
+                    if !matches!(rv, RelVal::Taint) {
+                        if elem_is_ref {
+                            let arr_idx = self.arrs[arr_id].vals.len();
+                            if let RelVal::Str(Cow::Borrowed(raw_s)) = &rv {
+                                if let RelNodeKind::Ref { allowed_recs } =
+                                    &self.plan.nodes[*elem].kind
+                                {
+                                    self.pending_refs.push(RelPendingRef {
+                                        target: RelPendingTarget::Arr { arr_id, arr_idx },
+                                        raw_str: raw_s,
+                                        tail: self.plan.nodes[*elem].tail.as_ref(),
+                                        allowed_recs: allowed_recs.as_slice(),
+                                        container: arr_ref,
+                                        own_seg: seg,
+                                    });
+                                }
+                            }
+                            if self.need_output {
+                                self.arrs[arr_id].vals.push(rv);
+                            } else {
+                                self.arrs[arr_id].vals.push(RelVal::Absent);
+                            }
+                        } else if self.need_output {
+                            self.arrs[arr_id].vals.push(rv);
+                        }
+                    }
+                }
+                (RelVal::Arr(arr_id), Some(arr_ref))
+            }
+            RelNodeKind::Map { key_leaf, val } => {
+                let CoreValue::Object(entries) = raw else {
+                    self.push_rel_fail(
+                        node.tail.as_ref(),
+                        parent,
+                        own_seg,
+                        "expected map".into(),
+                        "E4001",
+                    );
+                    return (RelVal::Taint, None);
+                };
+                let map_id = self.maps.len();
+                let map_ref = RelContainerRef::Map(map_id);
+                let mut entries_map = FxHashMap::default();
+                entries_map.reserve(entries.len());
+                self.maps.push(RelMapInst {
+                    parent,
+                    own_seg,
+                    entries_map,
+                    vals: Vec::with_capacity(if self.need_output { entries.len() } else { 0 }),
+                });
+                let key_is_any_str = matches!(
+                    self.plan.leaf_plan.nodes[*key_leaf].kind,
+                    FastNodeKind::Prim(FastPrimKind::String) | FastNodeKind::Any
+                );
+                let val_is_ref = matches!(self.plan.nodes[*val].kind, RelNodeKind::Ref { .. });
+                for (k, v) in entries {
+                    if !key_is_any_str {
+                        let k_cv = CoreValue::Str(k.clone());
+                        if !self.plan.leaf_plan.check_node(&k_cv, *key_leaf) {
+                            let mut segs = self.copy_rel_segs(Some(map_ref), None);
+                            self.plan.leaf_plan.validate_node(
+                                &k_cv,
+                                *key_leaf,
+                                &mut segs,
+                                &mut self.diags,
+                            );
+                            continue;
+                        }
+                    }
+                    let seg = RelSegRef::Key(k.as_str());
+                    let (rv, rc) = self.bind_node_core(v, *val, Some(map_ref), Some(seg));
+                    if self.fallback_needed {
+                        return (RelVal::Taint, None);
+                    }
+                    if !matches!(rv, RelVal::Taint) {
+                        if let Some(c) = rc {
+                            self.maps[map_id].entries_map.insert(k.as_str(), c);
+                        }
+                        if val_is_ref {
+                            let map_pos = self.maps[map_id].vals.len();
+                            if let RelVal::Str(Cow::Borrowed(raw_s)) = &rv {
+                                if let RelNodeKind::Ref { allowed_recs } =
+                                    &self.plan.nodes[*val].kind
+                                {
+                                    self.pending_refs.push(RelPendingRef {
+                                        target: RelPendingTarget::Map { map_id, map_pos },
+                                        raw_str: raw_s,
+                                        tail: self.plan.nodes[*val].tail.as_ref(),
+                                        allowed_recs: allowed_recs.as_slice(),
+                                        container: map_ref,
+                                        own_seg: seg,
+                                    });
+                                }
+                            }
+                            if self.need_output {
+                                self.maps[map_id].vals.push((k.as_str(), rv));
+                            } else {
+                                self.maps[map_id].vals.push((k.as_str(), RelVal::Absent));
+                            }
+                        } else if self.need_output {
+                            self.maps[map_id].vals.push((k.as_str(), rv));
+                        }
+                    }
+                }
+                (RelVal::Map(map_id), Some(map_ref))
+            }
+            RelNodeKind::Rec(rec_id) => {
+                let CoreValue::Object(entries) = raw else {
+                    self.diags.push(FastDiag {
+                        severity: IrSeverity::Error,
+                        id: None,
+                        message: "expected record".into(),
+                        segs: self.copy_rel_segs(parent, own_seg),
+                        code: "E4001".into(),
+                    });
+                    return (RelVal::Taint, None);
+                };
+                let rec = &self.plan.recs[*rec_id];
+                let slot_count = rec.slots.len();
+                let mut slots = Vec::with_capacity(slot_count);
+                for sd in &rec.slots {
+                    slots.push(match sd.kind {
+                        RelSlotKind::Dflt => RelVal::UnforcedDflt,
+                        RelSlotKind::Der => RelVal::UnforcedDer,
+                        RelSlotKind::Req | RelSlotKind::Opt => RelVal::Absent,
+                    });
+                }
+                let inst_id = self.instances.len();
+                let inst_ref = RelContainerRef::Rec(inst_id);
+                let slot_containers = if rec.has_container_slots {
+                    vec![None; slot_count]
+                } else {
+                    Vec::new()
+                };
+                self.instances.push(RelRecInst {
+                    rec_id: *rec_id,
+                    parent,
+                    own_seg,
+                    slots,
+                    slot_containers,
+                    input_order: Vec::with_capacity(if self.need_output {
+                        entries.len()
+                    } else {
+                        0
+                    }),
+                    supplied_mask: vec![false; slot_count],
+                    open_extra_keys: FxHashSet::default(),
+                });
+                for (k, v) in entries {
+                    let Some(&s_idx) = rec.slot_by_name.get(k.as_str()) else {
+                        if rec.open {
+                            if self.instances[inst_id].open_extra_keys.contains(k.as_str()) {
+                                self.fallback_needed = true;
+                                return (RelVal::Taint, None);
+                            }
+                            self.instances[inst_id].open_extra_keys.insert(k.as_str());
+                            if self.need_output {
+                                self.instances[inst_id]
+                                    .input_order
+                                    .push(RelRecOrderEntry::Extra(
+                                        k.as_str(),
+                                        RelInputRef::Core(v),
+                                    ));
+                            }
+                        } else {
+                            let segs = self
+                                .copy_rel_segs(Some(inst_ref), Some(RelSegRef::Name(k.as_str())));
+                            self.diags.push(FastDiag {
+                                severity: IrSeverity::Error,
+                                id: None,
+                                message: format!(
+                                    "undeclared member {k} on closed record{}",
+                                    rec.closed_suffix
+                                ),
+                                segs,
+                                code: "E4003".into(),
+                            });
+                        }
+                        continue;
+                    };
+                    if self.instances[inst_id].supplied_mask[s_idx] {
+                        self.fallback_needed = true;
+                        return (RelVal::Taint, None);
+                    }
+                    self.instances[inst_id].supplied_mask[s_idx] = true;
+                    let sd = &rec.slots[s_idx];
+                    if sd.kind == RelSlotKind::Der {
+                        self.fallback_needed = true;
+                        return (RelVal::Taint, None);
+                    }
+                    let slot_node = sd.node;
+                    let seg = RelSegRef::Name(sd.name.as_str());
+                    let (rv, rc) = self.bind_node_core(v, slot_node, Some(inst_ref), Some(seg));
+                    if self.fallback_needed {
+                        return (RelVal::Taint, None);
+                    }
+                    if rec.has_container_slots {
+                        self.instances[inst_id].slot_containers[s_idx] = rc;
+                    }
+                    if !matches!(rv, RelVal::Taint) {
+                        if let RelNodeKind::Ref { allowed_recs } = &self.plan.nodes[slot_node].kind
+                        {
+                            if let RelVal::Str(Cow::Borrowed(raw_s)) = &rv {
+                                self.pending_refs.push(RelPendingRef {
+                                    target: RelPendingTarget::Slot {
+                                        inst_id,
+                                        slot_idx: s_idx,
+                                    },
+                                    raw_str: raw_s,
+                                    tail: self.plan.nodes[slot_node].tail.as_ref(),
+                                    allowed_recs: allowed_recs.as_slice(),
+                                    container: inst_ref,
+                                    own_seg: seg,
+                                });
+                            }
+                        }
+                        self.instances[inst_id].slots[s_idx] = rv;
+                        if self.need_output {
+                            self.instances[inst_id]
+                                .input_order
+                                .push(RelRecOrderEntry::Slot(s_idx));
+                        }
+                    } else {
+                        self.instances[inst_id].slots[s_idx] = RelVal::Taint;
+                    }
+                }
+                for s_idx in 0..slot_count {
+                    let sd = &rec.slots[s_idx];
+                    if sd.kind == RelSlotKind::Req && !self.instances[inst_id].supplied_mask[s_idx]
+                    {
+                        self.instances[inst_id].slots[s_idx] = RelVal::Taint;
+                        let segs = self
+                            .copy_rel_segs(Some(inst_ref), Some(RelSegRef::Name(sd.name.as_str())));
+                        self.diags.push(FastDiag {
+                            severity: IrSeverity::Error,
+                            id: None,
+                            message: format!("required member {} missing", sd.name),
+                            segs,
+                            code: "E4002".into(),
+                        });
+                    }
+                }
+                (RelVal::Rec(inst_id), Some(inst_ref))
+            }
+        }
+    }
+
+    fn bind_leaf_core(
+        &mut self,
+        raw: &'a CoreValue,
+        leaf_idx: usize,
+        parent: Option<RelContainerRef>,
+        own_seg: Option<RelSegRef<'a>>,
+    ) -> (RelVal<'a>, Option<RelContainerRef>) {
+        if self.plan.leaf_plan.check_node(raw, leaf_idx) {
+            let rv = match (&self.plan.leaf_plan.nodes[leaf_idx].kind, raw) {
+                (FastNodeKind::Prim(FastPrimKind::Float), CoreValue::Int(b))
+                | (FastNodeKind::RangeFloat { .. }, CoreValue::Int(b))
+                | (
+                    FastNodeKind::Lit {
+                        val: FastLitVal::Float(_),
+                        ..
+                    },
+                    CoreValue::Int(b),
+                ) => RelVal::Float(bigint_to_exact_f64(b).unwrap_or(0.0)),
+                (_, CoreValue::Null) => RelVal::Null,
+                (_, CoreValue::Bool(b)) => RelVal::Bool(*b),
+                (_, CoreValue::Str(s)) => RelVal::Str(Cow::Borrowed(s.as_str())),
+                (_, CoreValue::Float(f)) => RelVal::Float(if *f == 0.0 { 0.0 } else { *f }),
+                (_, CoreValue::Int(b)) => {
+                    if let Ok(i) = i64::try_from(b) {
+                        RelVal::IntSmall(i)
+                    } else {
+                        RelVal::IntBig(b.clone())
+                    }
+                }
+                _ => RelVal::Taint,
+            };
+            return (rv, Some(RelContainerRef::Scalar));
+        }
+        let mut segs = self.copy_rel_segs(parent, own_seg);
+        self.plan
+            .leaf_plan
+            .validate_node(raw, leaf_idx, &mut segs, &mut self.diags);
+        (RelVal::Taint, None)
+    }
+
+    #[cfg(feature = "serde")]
+    fn bind_node_serde(
+        &mut self,
+        raw: &'a serde_json::Value,
+        node_idx: usize,
+        parent: Option<RelContainerRef>,
+        own_seg: Option<RelSegRef<'a>>,
+    ) -> (RelVal<'a>, Option<RelContainerRef>) {
+        if self.fallback_needed {
+            return (RelVal::Taint, None);
+        }
+        let node = &self.plan.nodes[node_idx];
+        match &node.kind {
+            RelNodeKind::Leaf(leaf_idx) => self.bind_leaf_serde(raw, *leaf_idx, parent, own_seg),
+            RelNodeKind::Ref { .. } => {
+                if let serde_json::Value::String(s) = raw {
+                    (RelVal::Str(Cow::Borrowed(s.as_str())), None)
+                } else {
+                    self.push_rel_fail(
+                        node.tail.as_ref(),
+                        parent,
+                        own_seg,
+                        "expected reference path".into(),
+                        "E4001",
+                    );
+                    (RelVal::Taint, None)
+                }
+            }
+            RelNodeKind::Arr {
+                elem,
+                lo,
+                hi,
+                size_err_hi,
+            } => {
+                let serde_json::Value::Array(items) = raw else {
+                    self.push_rel_fail(
+                        node.tail.as_ref(),
+                        parent,
+                        own_seg,
+                        "expected array".into(),
+                        "E4001",
+                    );
+                    return (RelVal::Taint, None);
+                };
+                if let Some(l) = lo {
+                    let n = items.len() as i64;
+                    let h = hi.unwrap_or(i64::MAX);
+                    if n < *l || n > h {
+                        self.push_rel_fail(
+                            node.tail.as_ref(),
+                            parent,
+                            own_seg,
+                            format!("array size {n} outside {l}..{size_err_hi}"),
+                            "E4001",
+                        );
+                        return (RelVal::Taint, None);
+                    }
+                }
+                let arr_id = self.arrs.len();
+                let arr_ref = RelContainerRef::Arr(arr_id);
+                let len = items.len();
+                self.arrs.push(RelArrInst {
+                    parent,
+                    own_seg,
+                    items: vec![None; len],
+                    vals: Vec::with_capacity(if self.need_output { len } else { 0 }),
+                });
+                let elem_is_ref = matches!(self.plan.nodes[*elem].kind, RelNodeKind::Ref { .. });
+                for (i, item) in items.iter().enumerate() {
+                    let seg = RelSegRef::Idx(i);
+                    let (rv, rc) = self.bind_node_serde(item, *elem, Some(arr_ref), Some(seg));
+                    if self.fallback_needed {
+                        return (RelVal::Taint, None);
+                    }
+                    self.arrs[arr_id].items[i] = rc;
+                    if !matches!(rv, RelVal::Taint) {
+                        if elem_is_ref {
+                            let arr_idx = self.arrs[arr_id].vals.len();
+                            if let RelVal::Str(Cow::Borrowed(raw_s)) = &rv {
+                                if let RelNodeKind::Ref { allowed_recs } =
+                                    &self.plan.nodes[*elem].kind
+                                {
+                                    self.pending_refs.push(RelPendingRef {
+                                        target: RelPendingTarget::Arr { arr_id, arr_idx },
+                                        raw_str: raw_s,
+                                        tail: self.plan.nodes[*elem].tail.as_ref(),
+                                        allowed_recs: allowed_recs.as_slice(),
+                                        container: arr_ref,
+                                        own_seg: seg,
+                                    });
+                                }
+                            }
+                            if self.need_output {
+                                self.arrs[arr_id].vals.push(rv);
+                            } else {
+                                self.arrs[arr_id].vals.push(RelVal::Absent);
+                            }
+                        } else if self.need_output {
+                            self.arrs[arr_id].vals.push(rv);
+                        }
+                    }
+                }
+                (RelVal::Arr(arr_id), Some(arr_ref))
+            }
+            RelNodeKind::Map { key_leaf, val } => {
+                let serde_json::Value::Object(map) = raw else {
+                    self.push_rel_fail(
+                        node.tail.as_ref(),
+                        parent,
+                        own_seg,
+                        "expected map".into(),
+                        "E4001",
+                    );
+                    return (RelVal::Taint, None);
+                };
+                let map_id = self.maps.len();
+                let map_ref = RelContainerRef::Map(map_id);
+                let mut entries_map = FxHashMap::default();
+                entries_map.reserve(map.len());
+                self.maps.push(RelMapInst {
+                    parent,
+                    own_seg,
+                    entries_map,
+                    vals: Vec::with_capacity(if self.need_output { map.len() } else { 0 }),
+                });
+                let key_is_any_str = matches!(
+                    self.plan.leaf_plan.nodes[*key_leaf].kind,
+                    FastNodeKind::Prim(FastPrimKind::String) | FastNodeKind::Any
+                );
+                let val_is_ref = matches!(self.plan.nodes[*val].kind, RelNodeKind::Ref { .. });
+                for (k, v) in map {
+                    if !key_is_any_str {
+                        let k_sv = serde_json::Value::String(k.clone());
+                        if !self.plan.leaf_plan.check_serde_node(&k_sv, *key_leaf) {
+                            let mut segs = self.copy_rel_segs(Some(map_ref), None);
+                            self.plan.leaf_plan.validate_serde_node(
+                                &k_sv,
+                                *key_leaf,
+                                &mut segs,
+                                &mut self.diags,
+                            );
+                            continue;
+                        }
+                    }
+                    let seg = RelSegRef::Key(k.as_str());
+                    let (rv, rc) = self.bind_node_serde(v, *val, Some(map_ref), Some(seg));
+                    if self.fallback_needed {
+                        return (RelVal::Taint, None);
+                    }
+                    if !matches!(rv, RelVal::Taint) {
+                        if let Some(c) = rc {
+                            self.maps[map_id].entries_map.insert(k.as_str(), c);
+                        }
+                        if val_is_ref {
+                            let map_pos = self.maps[map_id].vals.len();
+                            if let RelVal::Str(Cow::Borrowed(raw_s)) = &rv {
+                                if let RelNodeKind::Ref { allowed_recs } =
+                                    &self.plan.nodes[*val].kind
+                                {
+                                    self.pending_refs.push(RelPendingRef {
+                                        target: RelPendingTarget::Map { map_id, map_pos },
+                                        raw_str: raw_s,
+                                        tail: self.plan.nodes[*val].tail.as_ref(),
+                                        allowed_recs: allowed_recs.as_slice(),
+                                        container: map_ref,
+                                        own_seg: seg,
+                                    });
+                                }
+                            }
+                            if self.need_output {
+                                self.maps[map_id].vals.push((k.as_str(), rv));
+                            } else {
+                                self.maps[map_id].vals.push((k.as_str(), RelVal::Absent));
+                            }
+                        } else if self.need_output {
+                            self.maps[map_id].vals.push((k.as_str(), rv));
+                        }
+                    }
+                }
+                (RelVal::Map(map_id), Some(map_ref))
+            }
+            RelNodeKind::Rec(rec_id) => {
+                let serde_json::Value::Object(map) = raw else {
+                    self.diags.push(FastDiag {
+                        severity: IrSeverity::Error,
+                        id: None,
+                        message: "expected record".into(),
+                        segs: self.copy_rel_segs(parent, own_seg),
+                        code: "E4001".into(),
+                    });
+                    return (RelVal::Taint, None);
+                };
+                let rec = &self.plan.recs[*rec_id];
+                let slot_count = rec.slots.len();
+                let mut slots = Vec::with_capacity(slot_count);
+                for sd in &rec.slots {
+                    slots.push(match sd.kind {
+                        RelSlotKind::Dflt => RelVal::UnforcedDflt,
+                        RelSlotKind::Der => RelVal::UnforcedDer,
+                        RelSlotKind::Req | RelSlotKind::Opt => RelVal::Absent,
+                    });
+                }
+                let inst_id = self.instances.len();
+                let inst_ref = RelContainerRef::Rec(inst_id);
+                let slot_containers = if rec.has_container_slots {
+                    vec![None; slot_count]
+                } else {
+                    Vec::new()
+                };
+                self.instances.push(RelRecInst {
+                    rec_id: *rec_id,
+                    parent,
+                    own_seg,
+                    slots,
+                    slot_containers,
+                    input_order: Vec::with_capacity(if self.need_output { map.len() } else { 0 }),
+                    supplied_mask: vec![false; slot_count],
+                    open_extra_keys: FxHashSet::default(),
+                });
+                for (k, v) in map {
+                    let Some(&s_idx) = rec.slot_by_name.get(k.as_str()) else {
+                        if rec.open {
+                            self.instances[inst_id].open_extra_keys.insert(k.as_str());
+                            if self.need_output {
+                                self.instances[inst_id]
+                                    .input_order
+                                    .push(RelRecOrderEntry::Extra(
+                                        k.as_str(),
+                                        RelInputRef::Serde(v),
+                                    ));
+                            }
+                        } else {
+                            let segs = self
+                                .copy_rel_segs(Some(inst_ref), Some(RelSegRef::Name(k.as_str())));
+                            self.diags.push(FastDiag {
+                                severity: IrSeverity::Error,
+                                id: None,
+                                message: format!(
+                                    "undeclared member {k} on closed record{}",
+                                    rec.closed_suffix
+                                ),
+                                segs,
+                                code: "E4003".into(),
+                            });
+                        }
+                        continue;
+                    };
+                    self.instances[inst_id].supplied_mask[s_idx] = true;
+                    let sd = &rec.slots[s_idx];
+                    if sd.kind == RelSlotKind::Der {
+                        self.fallback_needed = true;
+                        return (RelVal::Taint, None);
+                    }
+                    let slot_node = sd.node;
+                    let seg = RelSegRef::Name(sd.name.as_str());
+                    let (rv, rc) = self.bind_node_serde(v, slot_node, Some(inst_ref), Some(seg));
+                    if self.fallback_needed {
+                        return (RelVal::Taint, None);
+                    }
+                    if rec.has_container_slots {
+                        self.instances[inst_id].slot_containers[s_idx] = rc;
+                    }
+                    if !matches!(rv, RelVal::Taint) {
+                        if let RelNodeKind::Ref { allowed_recs } = &self.plan.nodes[slot_node].kind
+                        {
+                            if let RelVal::Str(Cow::Borrowed(raw_s)) = &rv {
+                                self.pending_refs.push(RelPendingRef {
+                                    target: RelPendingTarget::Slot {
+                                        inst_id,
+                                        slot_idx: s_idx,
+                                    },
+                                    raw_str: raw_s,
+                                    tail: self.plan.nodes[slot_node].tail.as_ref(),
+                                    allowed_recs: allowed_recs.as_slice(),
+                                    container: inst_ref,
+                                    own_seg: seg,
+                                });
+                            }
+                        }
+                        self.instances[inst_id].slots[s_idx] = rv;
+                        if self.need_output {
+                            self.instances[inst_id]
+                                .input_order
+                                .push(RelRecOrderEntry::Slot(s_idx));
+                        }
+                    } else {
+                        self.instances[inst_id].slots[s_idx] = RelVal::Taint;
+                    }
+                }
+                for s_idx in 0..slot_count {
+                    let sd = &rec.slots[s_idx];
+                    if sd.kind == RelSlotKind::Req && !self.instances[inst_id].supplied_mask[s_idx]
+                    {
+                        self.instances[inst_id].slots[s_idx] = RelVal::Taint;
+                        let segs = self
+                            .copy_rel_segs(Some(inst_ref), Some(RelSegRef::Name(sd.name.as_str())));
+                        self.diags.push(FastDiag {
+                            severity: IrSeverity::Error,
+                            id: None,
+                            message: format!("required member {} missing", sd.name),
+                            segs,
+                            code: "E4002".into(),
+                        });
+                    }
+                }
+                (RelVal::Rec(inst_id), Some(inst_ref))
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    fn bind_leaf_serde(
+        &mut self,
+        raw: &'a serde_json::Value,
+        leaf_idx: usize,
+        parent: Option<RelContainerRef>,
+        own_seg: Option<RelSegRef<'a>>,
+    ) -> (RelVal<'a>, Option<RelContainerRef>) {
+        if self.plan.leaf_plan.check_serde_node(raw, leaf_idx) {
+            let rv = match (&self.plan.leaf_plan.nodes[leaf_idx].kind, raw) {
+                (FastNodeKind::Prim(FastPrimKind::Float), serde_json::Value::Number(n))
+                | (FastNodeKind::RangeFloat { .. }, serde_json::Value::Number(n))
+                | (
+                    FastNodeKind::Lit {
+                        val: FastLitVal::Float(_),
+                        ..
+                    },
+                    serde_json::Value::Number(n),
+                ) => {
+                    let f = n.as_f64().unwrap_or(0.0);
+                    RelVal::Float(if f == 0.0 { 0.0 } else { f })
+                }
+                (_, serde_json::Value::Null) => RelVal::Null,
+                (_, serde_json::Value::Bool(b)) => RelVal::Bool(*b),
+                (_, serde_json::Value::String(s)) => RelVal::Str(Cow::Borrowed(s.as_str())),
+                (_, serde_json::Value::Number(n)) => {
+                    if let Some(i) = n.as_i64() {
+                        RelVal::IntSmall(i)
+                    } else if let Some(u) = n.as_u64() {
+                        if let Ok(i) = i64::try_from(u) {
+                            RelVal::IntSmall(i)
+                        } else {
+                            RelVal::IntBig(BigInt::from(u))
+                        }
+                    } else if let Some(f) = n.as_f64() {
+                        RelVal::Float(if f == 0.0 { 0.0 } else { f })
+                    } else {
+                        RelVal::Taint
+                    }
+                }
+                _ => RelVal::Taint,
+            };
+            return (rv, Some(RelContainerRef::Scalar));
+        }
+        let mut segs = self.copy_rel_segs(parent, own_seg);
+        self.plan
+            .leaf_plan
+            .validate_serde_node(raw, leaf_idx, &mut segs, &mut self.diags);
+        (RelVal::Taint, None)
+    }
+
+    fn resolve_canonical_path(&self, raw_str: &str) -> RelPathRes {
+        let bytes = raw_str.as_bytes();
+        let len = bytes.len();
+        if len == 0 {
+            return RelPathRes::Fallback;
+        }
+        let mut pos;
+        if bytes[0] == b'$' {
+            pos = 1;
+        } else {
+            if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+                return RelPathRes::Fallback;
+            }
+            pos = 1;
+            while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                pos += 1;
+            }
+            while pos < len {
+                if bytes[pos] == b'.' {
+                    pos += 1;
+                    if pos >= len || !(bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_') {
+                        return RelPathRes::Fallback;
+                    }
+                    pos += 1;
+                    while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                        pos += 1;
+                    }
+                } else if bytes[pos] == b'[' {
+                    let Some(rel_close) = raw_str[pos + 1..].find(']') else {
+                        return RelPathRes::Fallback;
+                    };
+                    let close = pos + 1 + rel_close;
+                    if bytes[pos + 1] == b'"' {
+                        if close <= pos + 2 || bytes[close - 1] != b'"' {
+                            return RelPathRes::Fallback;
+                        }
+                        for &qc in &bytes[pos + 2..close - 1] {
+                            if qc == b'"' || qc == b'\\' || qc < 32 {
+                                return RelPathRes::Fallback;
+                            }
+                        }
+                    } else {
+                        if close == pos + 1 {
+                            return RelPathRes::Fallback;
+                        }
+                        for &qc in &bytes[pos + 1..close] {
+                            if !qc.is_ascii_digit() {
+                                return RelPathRes::Fallback;
+                            }
+                        }
+                    }
+                    pos = close + 1;
+                } else {
+                    return RelPathRes::Fallback;
+                }
+            }
+            return RelPathRes::Dangling;
+        }
+
+        let mut cur = match self.root_container {
+            Some(RelContainerRef::Rec(id)) => RelWalkCur::Rec(id),
+            Some(RelContainerRef::Arr(id)) => RelWalkCur::Arr(id),
+            Some(RelContainerRef::Map(id)) => RelWalkCur::Map(id),
+            Some(RelContainerRef::Scalar) | None => RelWalkCur::Scalar,
+        };
+        let mut dangling = false;
+        while pos < len {
+            if bytes[pos] == b'.' {
+                pos += 1;
+                if pos >= len || !(bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_') {
+                    return RelPathRes::Fallback;
+                }
+                let start = pos;
+                pos += 1;
+                while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                    pos += 1;
+                }
+                if dangling {
+                    continue;
+                }
+                let name = &raw_str[start..pos];
+                let RelWalkCur::Rec(inst_id) = cur else {
+                    dangling = true;
+                    continue;
+                };
+                if matches!(name, "true" | "false" | "null") {
+                    dangling = true;
+                    continue;
+                }
+                let inst = &self.instances[inst_id];
+                let rec = &self.plan.recs[inst.rec_id];
+                let Some(&s_idx) = rec.slot_by_name.get(name) else {
+                    if rec.open && inst.open_extra_keys.contains(name) {
+                        return RelPathRes::Fallback;
+                    }
+                    dangling = true;
+                    continue;
+                };
+                if matches!(
+                    self.plan.nodes[rec.slots[s_idx].node].kind,
+                    RelNodeKind::Ref { .. }
+                ) {
+                    return RelPathRes::Fallback;
+                }
+                match inst.slots[s_idx] {
+                    RelVal::UnforcedDer | RelVal::UnforcedDflt | RelVal::Forcing => {
+                        return RelPathRes::Fallback;
+                    }
+                    RelVal::Absent | RelVal::Taint => {
+                        dangling = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                cur = if !rec.has_container_slots {
+                    RelWalkCur::Scalar
+                } else {
+                    match inst.slot_containers[s_idx] {
+                        Some(RelContainerRef::Rec(id)) => RelWalkCur::Rec(id),
+                        Some(RelContainerRef::Arr(id)) => RelWalkCur::Arr(id),
+                        Some(RelContainerRef::Map(id)) => RelWalkCur::Map(id),
+                        Some(RelContainerRef::Scalar) => RelWalkCur::Scalar,
+                        None => {
+                            dangling = true;
+                            continue;
+                        }
+                    }
+                };
+            } else if bytes[pos] == b'[' {
+                let Some(rel_close) = raw_str[pos + 1..].find(']') else {
+                    return RelPathRes::Fallback;
+                };
+                let close = pos + 1 + rel_close;
+                if bytes[pos + 1] == b'"' {
+                    if close <= pos + 2 || bytes[close - 1] != b'"' {
+                        return RelPathRes::Fallback;
+                    }
+                    for &qc in &bytes[pos + 2..close - 1] {
+                        if qc == b'"' || qc == b'\\' || qc < 32 {
+                            return RelPathRes::Fallback;
+                        }
+                    }
+                    let key = &raw_str[pos + 2..close - 1];
+                    pos = close + 1;
+                    if dangling {
+                        continue;
+                    }
+                    match cur {
+                        RelWalkCur::Map(map_id) => {
+                            let Some(&hit) = self.maps[map_id].entries_map.get(key) else {
+                                dangling = true;
+                                continue;
+                            };
+                            cur = match hit {
+                                RelContainerRef::Rec(id) => RelWalkCur::Rec(id),
+                                RelContainerRef::Arr(id) => RelWalkCur::Arr(id),
+                                RelContainerRef::Map(id) => RelWalkCur::Map(id),
+                                RelContainerRef::Scalar => RelWalkCur::Scalar,
+                            };
+                        }
+                        RelWalkCur::Rec(inst_id) => {
+                            if dot_spellable(key) {
+                                dangling = true;
+                                continue;
+                            }
+                            let inst = &self.instances[inst_id];
+                            let rec = &self.plan.recs[inst.rec_id];
+                            let Some(&s_idx) = rec.slot_by_name.get(key) else {
+                                if rec.open && inst.open_extra_keys.contains(key) {
+                                    return RelPathRes::Fallback;
+                                }
+                                dangling = true;
+                                continue;
+                            };
+                            if matches!(
+                                self.plan.nodes[rec.slots[s_idx].node].kind,
+                                RelNodeKind::Ref { .. }
+                            ) {
+                                return RelPathRes::Fallback;
+                            }
+                            match inst.slots[s_idx] {
+                                RelVal::UnforcedDer | RelVal::UnforcedDflt | RelVal::Forcing => {
+                                    return RelPathRes::Fallback;
+                                }
+                                RelVal::Absent | RelVal::Taint => {
+                                    dangling = true;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            cur = if !rec.has_container_slots {
+                                RelWalkCur::Scalar
+                            } else {
+                                match inst.slot_containers[s_idx] {
+                                    Some(RelContainerRef::Rec(id)) => RelWalkCur::Rec(id),
+                                    Some(RelContainerRef::Arr(id)) => RelWalkCur::Arr(id),
+                                    Some(RelContainerRef::Map(id)) => RelWalkCur::Map(id),
+                                    Some(RelContainerRef::Scalar) => RelWalkCur::Scalar,
+                                    None => {
+                                        dangling = true;
+                                        continue;
+                                    }
+                                }
+                            };
+                        }
+                        _ => {
+                            dangling = true;
+                        }
+                    }
+                } else {
+                    if close == pos + 1 {
+                        return RelPathRes::Fallback;
+                    }
+                    let mut idx = 0usize;
+                    for &qc in &bytes[pos + 1..close] {
+                        if !qc.is_ascii_digit() {
+                            return RelPathRes::Fallback;
+                        }
+                        idx = idx.saturating_mul(10).saturating_add((qc - b'0') as usize);
+                    }
+                    pos = close + 1;
+                    if dangling {
+                        continue;
+                    }
+                    let RelWalkCur::Arr(arr_id) = cur else {
+                        dangling = true;
+                        continue;
+                    };
+                    let Some(item) = self.arrs[arr_id].items.get(idx).copied().flatten() else {
+                        dangling = true;
+                        continue;
+                    };
+                    cur = match item {
+                        RelContainerRef::Rec(id) => RelWalkCur::Rec(id),
+                        RelContainerRef::Arr(id) => RelWalkCur::Arr(id),
+                        RelContainerRef::Map(id) => RelWalkCur::Map(id),
+                        RelContainerRef::Scalar => RelWalkCur::Scalar,
+                    };
+                }
+            } else {
+                return RelPathRes::Fallback;
+            }
+        }
+        if dangling {
+            RelPathRes::Dangling
+        } else if let RelWalkCur::Rec(target_id) = cur {
+            RelPathRes::Found(target_id)
+        } else {
+            RelPathRes::Found(usize::MAX)
+        }
+    }
+
+    fn force_slot(&mut self, inst_id: usize, slot_idx: usize) -> RelVal<'a> {
+        let cur = self.instances[inst_id].slots[slot_idx].clone();
+        match cur {
+            RelVal::Forcing => {
+                self.fallback_needed = true;
+                return RelVal::Taint;
+            }
+            RelVal::UnforcedDflt | RelVal::UnforcedDer => {}
+            other => return other,
+        }
+        let rec_id = self.instances[inst_id].rec_id;
+        let sd = &self.plan.recs[rec_id].slots[slot_idx];
+        let ex = if matches!(cur, RelVal::UnforcedDflt) {
+            sd.dflt_expr.as_ref().expect("dflt_expr")
+        } else {
+            sd.der_expr.as_ref().expect("der_expr")
+        };
+        self.instances[inst_id].slots[slot_idx] = RelVal::Forcing;
+        let raw_val = self.eval_rel_expr(ex, inst_id);
+        if matches!(raw_val, RelVal::Taint) || self.fallback_needed {
+            self.instances[inst_id].slots[slot_idx] = RelVal::Taint;
+            return RelVal::Taint;
+        }
+        let RelNodeKind::Leaf(leaf_idx) = self.plan.nodes[sd.node].kind else {
+            self.fallback_needed = true;
+            self.instances[inst_id].slots[slot_idx] = RelVal::Taint;
+            return RelVal::Taint;
+        };
+        let cv = match self.rel_val_to_core_for_leaf(&raw_val) {
+            Some(c) => c,
+            None => {
+                self.fallback_needed = true;
+                self.instances[inst_id].slots[slot_idx] = RelVal::Taint;
+                return RelVal::Taint;
+            }
+        };
+        let node_ref = &self.plan.leaf_plan.nodes[leaf_idx];
+        if !self.plan.leaf_plan.check_node(&cv, leaf_idx) {
+            let mut segs = self.copy_rel_segs(
+                Some(RelContainerRef::Rec(inst_id)),
+                Some(RelSegRef::Name(sd.name.as_str())),
+            );
+            self.plan
+                .leaf_plan
+                .validate_node(&cv, leaf_idx, &mut segs, &mut self.diags);
+            self.instances[inst_id].slots[slot_idx] = RelVal::Taint;
+            return RelVal::Taint;
+        }
+        let out_val = match (&node_ref.kind, &raw_val) {
+            (FastNodeKind::Prim(FastPrimKind::Float), RelVal::IntSmall(i)) => {
+                RelVal::Float(*i as f64)
+            }
+            (FastNodeKind::Prim(FastPrimKind::Float), RelVal::IntBig(b))
+            | (FastNodeKind::RangeFloat { .. }, RelVal::IntBig(b))
+            | (
+                FastNodeKind::Lit {
+                    val: FastLitVal::Float(_),
+                    ..
+                },
+                RelVal::IntBig(b),
+            ) => RelVal::Float(bigint_to_exact_f64(b).unwrap_or(0.0)),
+            (FastNodeKind::RangeFloat { .. }, RelVal::IntSmall(i))
+            | (
+                FastNodeKind::Lit {
+                    val: FastLitVal::Float(_),
+                    ..
+                },
+                RelVal::IntSmall(i),
+            ) => RelVal::Float(*i as f64),
+            _ => raw_val,
+        };
+        self.instances[inst_id].slots[slot_idx] = out_val.clone();
+        out_val
+    }
+
+    fn rel_val_to_core_for_leaf(&self, v: &RelVal<'a>) -> Option<CoreValue> {
+        match v {
+            RelVal::Null => Some(CoreValue::Null),
+            RelVal::Bool(b) => Some(CoreValue::Bool(*b)),
+            RelVal::IntSmall(i) => Some(CoreValue::Int(BigInt::from(*i))),
+            RelVal::IntBig(b) => Some(CoreValue::Int(b.clone())),
+            RelVal::Float(f) => Some(CoreValue::Float(if *f == 0.0 { 0.0 } else { *f })),
+            RelVal::Str(s) => Some(CoreValue::Str(s.to_string())),
+            _ => None,
+        }
+    }
+
+    fn eval_rel_expr(&mut self, ex: &RelExpr, inst_id: usize) -> RelVal<'a> {
+        if self.fallback_needed {
+            return RelVal::Taint;
+        }
+        match ex {
+            RelExpr::Lit(lv) => match lv {
+                RelLitVal::Null => RelVal::Null,
+                RelLitVal::Bool(b) => RelVal::Bool(*b),
+                RelLitVal::Str(s) => RelVal::Str(Cow::Owned(s.clone())),
+                RelLitVal::IntSmall(i) => RelVal::IntSmall(*i),
+                RelLitVal::IntBig(b) => RelVal::IntBig(b.clone()),
+                RelLitVal::Float(f) => RelVal::Float(*f),
+            },
+            RelExpr::This => RelVal::Rec(inst_id),
+            RelExpr::Parent => {
+                if let Some(RelContainerRef::Rec(pid)) = self.instances[inst_id].parent {
+                    RelVal::Rec(pid)
+                } else {
+                    self.fallback_needed = true;
+                    RelVal::Taint
+                }
+            }
+            RelExpr::Root => {
+                if let Some(RelContainerRef::Rec(rid)) = self.root_container {
+                    RelVal::Rec(rid)
+                } else {
+                    self.fallback_needed = true;
+                    RelVal::Taint
+                }
+            }
+            RelExpr::Key => {
+                let inst = &self.instances[inst_id];
+                match (inst.parent, inst.own_seg) {
+                    (Some(RelContainerRef::Map(_)), Some(RelSegRef::Key(k))) => {
+                        RelVal::Str(Cow::Borrowed(k))
+                    }
+                    (Some(RelContainerRef::Arr(_)), Some(RelSegRef::Idx(i))) => {
+                        if let Ok(ii) = i64::try_from(i) {
+                            RelVal::IntSmall(ii)
+                        } else {
+                            RelVal::IntBig(BigInt::from(i))
+                        }
+                    }
+                    _ => {
+                        self.fallback_needed = true;
+                        RelVal::Taint
+                    }
+                }
+            }
+            RelExpr::Path => {
+                let segs = self.copy_rel_segs(Some(RelContainerRef::Rec(inst_id)), None);
+                if segs.is_empty() {
+                    RelVal::Str(Cow::Borrowed("$"))
+                } else {
+                    let root_seg = Seg::Name(Rc::from("$"));
+                    RelVal::Str(Cow::Owned(path_str_iter(
+                        std::iter::once(&root_seg).chain(segs.iter()),
+                        None,
+                    )))
+                }
+            }
+            RelExpr::Slot(idx) => self.force_slot(inst_id, *idx),
+            RelExpr::Member { x, name, safe } => {
+                let xv = self.eval_rel_expr(x, inst_id);
+                if matches!(xv, RelVal::Taint) || self.fallback_needed {
+                    return RelVal::Taint;
+                }
+                if *safe && matches!(xv, RelVal::Null | RelVal::Absent) {
+                    return RelVal::Absent;
+                }
+                let target_id = match xv {
+                    RelVal::Ref { target_inst, .. } | RelVal::Rec(target_inst) => target_inst,
+                    _ => {
+                        self.fallback_needed = true;
+                        return RelVal::Taint;
+                    }
+                };
+                let target_inst = &self.instances[target_id];
+                let target_rec = &self.plan.recs[target_inst.rec_id];
+                let Some(&s_idx) = target_rec.slot_by_name.get(name.as_str()) else {
+                    if target_rec.open && target_inst.open_extra_keys.contains(name.as_str()) {
+                        self.fallback_needed = true;
+                        return RelVal::Taint;
+                    }
+                    return RelVal::Absent;
+                };
+                self.force_slot(target_id, s_idx)
+            }
+            RelExpr::Tpl { strs, exprs } => {
+                let mut out = strs[0].clone();
+                for (i, sub_ex) in exprs.iter().enumerate() {
+                    let vv = self.eval_rel_expr(sub_ex, inst_id);
+                    if matches!(vv, RelVal::Taint) || self.fallback_needed {
+                        return RelVal::Taint;
+                    }
+                    if !self.append_rel_str(&vv, &mut out) {
+                        self.fallback_needed = true;
+                        return RelVal::Taint;
+                    }
+                    out.push_str(&strs[i + 1]);
+                }
+                RelVal::Str(Cow::Owned(out))
+            }
+            RelExpr::If { c, t, f } => {
+                let cv = self.eval_rel_expr(c, inst_id);
+                if matches!(cv, RelVal::Taint) || self.fallback_needed {
+                    return RelVal::Taint;
+                }
+                let RelVal::Bool(b) = cv else {
+                    self.fallback_needed = true;
+                    return RelVal::Taint;
+                };
+                self.eval_rel_expr(if b { t } else { f }, inst_id)
+            }
+            RelExpr::Un { op, x } => {
+                let xv = self.eval_rel_expr(x, inst_id);
+                if matches!(xv, RelVal::Taint) || self.fallback_needed {
+                    return RelVal::Taint;
+                }
+                match (op, xv) {
+                    (RelUnOp::Not, RelVal::Bool(b)) => RelVal::Bool(!b),
+                    (RelUnOp::Neg, RelVal::IntSmall(i)) => match i.checked_neg() {
+                        Some(n) => RelVal::IntSmall(n),
+                        None => RelVal::IntBig(-BigInt::from(i)),
+                    },
+                    (RelUnOp::Neg, RelVal::IntBig(b)) => RelVal::IntBig(-b),
+                    (RelUnOp::Neg, RelVal::Float(f)) => {
+                        let nf = -f;
+                        RelVal::Float(if nf == 0.0 { 0.0 } else { nf })
+                    }
+                    _ => {
+                        self.fallback_needed = true;
+                        RelVal::Taint
+                    }
+                }
+            }
+            RelExpr::Bin { op, l, r } => {
+                if matches!(op, RelBinOp::And | RelBinOp::Or) {
+                    let lv = self.eval_rel_expr(l, inst_id);
+                    if matches!(lv, RelVal::Taint) || self.fallback_needed {
+                        return RelVal::Taint;
+                    }
+                    let RelVal::Bool(lb) = lv else {
+                        self.fallback_needed = true;
+                        return RelVal::Taint;
+                    };
+                    if matches!(op, RelBinOp::And) && !lb {
+                        return RelVal::Bool(false);
+                    }
+                    if matches!(op, RelBinOp::Or) && lb {
+                        return RelVal::Bool(true);
+                    }
+                    let rv = self.eval_rel_expr(r, inst_id);
+                    if matches!(rv, RelVal::Taint) || self.fallback_needed {
+                        return RelVal::Taint;
+                    }
+                    let RelVal::Bool(rb) = rv else {
+                        self.fallback_needed = true;
+                        return RelVal::Taint;
+                    };
+                    return RelVal::Bool(rb);
+                }
+                let lv = self.eval_rel_expr(l, inst_id);
+                if matches!(lv, RelVal::Taint) || self.fallback_needed {
+                    return RelVal::Taint;
+                }
+                let rv = self.eval_rel_expr(r, inst_id);
+                if matches!(rv, RelVal::Taint) || self.fallback_needed {
+                    return RelVal::Taint;
+                }
+                match op {
+                    RelBinOp::Eq | RelBinOp::Ne => {
+                        let Some(eq) = self.rel_eq(&lv, &rv) else {
+                            self.fallback_needed = true;
+                            return RelVal::Taint;
+                        };
+                        RelVal::Bool(if matches!(op, RelBinOp::Eq) { eq } else { !eq })
+                    }
+                    RelBinOp::Lt | RelBinOp::Le | RelBinOp::Gt | RelBinOp::Ge => {
+                        let Some(ord) = self.rel_cmp(&lv, &rv) else {
+                            self.fallback_needed = true;
+                            return RelVal::Taint;
+                        };
+                        RelVal::Bool(match op {
+                            RelBinOp::Lt => ord.is_lt(),
+                            RelBinOp::Le => ord.is_le(),
+                            RelBinOp::Gt => ord.is_gt(),
+                            RelBinOp::Ge => ord.is_ge(),
+                            _ => false,
+                        })
+                    }
+                    RelBinOp::Add | RelBinOp::Sub | RelBinOp::Mul => match (lv, rv) {
+                        (RelVal::IntSmall(a), RelVal::IntSmall(b)) => {
+                            let res = match op {
+                                RelBinOp::Add => a.checked_add(b),
+                                RelBinOp::Sub => a.checked_sub(b),
+                                RelBinOp::Mul => a.checked_mul(b),
+                                _ => None,
+                            };
+                            if let Some(v) = res {
+                                RelVal::IntSmall(v)
+                            } else {
+                                let ba = BigInt::from(a);
+                                let bb = BigInt::from(b);
+                                RelVal::IntBig(match op {
+                                    RelBinOp::Add => ba + bb,
+                                    RelBinOp::Sub => ba - bb,
+                                    RelBinOp::Mul => ba * bb,
+                                    _ => unreachable!(),
+                                })
+                            }
+                        }
+                        (RelVal::IntSmall(a), RelVal::IntBig(b)) => {
+                            let ba = BigInt::from(a);
+                            RelVal::IntBig(match op {
+                                RelBinOp::Add => ba + b,
+                                RelBinOp::Sub => ba - b,
+                                RelBinOp::Mul => ba * b,
+                                _ => unreachable!(),
+                            })
+                        }
+                        (RelVal::IntBig(a), RelVal::IntSmall(b)) => {
+                            let bb = BigInt::from(b);
+                            RelVal::IntBig(match op {
+                                RelBinOp::Add => a + bb,
+                                RelBinOp::Sub => a - bb,
+                                RelBinOp::Mul => a * bb,
+                                _ => unreachable!(),
+                            })
+                        }
+                        (RelVal::IntBig(a), RelVal::IntBig(b)) => RelVal::IntBig(match op {
+                            RelBinOp::Add => a + b,
+                            RelBinOp::Sub => a - b,
+                            RelBinOp::Mul => a * b,
+                            _ => unreachable!(),
+                        }),
+                        (RelVal::Float(a), RelVal::Float(b)) => {
+                            let ans = match op {
+                                RelBinOp::Add => a + b,
+                                RelBinOp::Sub => a - b,
+                                RelBinOp::Mul => a * b,
+                                _ => unreachable!(),
+                            };
+                            if !ans.is_finite() {
+                                self.fallback_needed = true;
+                                return RelVal::Taint;
+                            }
+                            RelVal::Float(if ans == 0.0 { 0.0 } else { ans })
+                        }
+                        _ => {
+                            self.fallback_needed = true;
+                            RelVal::Taint
+                        }
+                    },
+                    RelBinOp::And | RelBinOp::Or => unreachable!(),
+                }
+            }
+            RelExpr::RefCount(edge_idx) => {
+                let num_inst = self.instances.len();
+                let count = if self.edge_counts.is_empty() {
+                    0
+                } else {
+                    self.edge_counts[edge_idx * num_inst + inst_id]
+                };
+                RelVal::IntSmall(count as i64)
+            }
+            RelExpr::ArrCount(arr_ex) => {
+                let av = self.eval_rel_expr(arr_ex, inst_id);
+                if matches!(av, RelVal::Taint) || self.fallback_needed {
+                    return RelVal::Taint;
+                }
+                let RelVal::Arr(arr_id) = av else {
+                    self.fallback_needed = true;
+                    return RelVal::Taint;
+                };
+                RelVal::IntSmall(self.arrs[arr_id].items.len() as i64)
+            }
+        }
+    }
+
+    fn append_rel_str(&self, v: &RelVal<'a>, out: &mut String) -> bool {
+        use std::fmt::Write;
+        match v {
+            RelVal::Str(s) => {
+                out.push_str(s);
+                true
+            }
+            RelVal::IntSmall(i) => {
+                let _ = write!(out, "{i}");
+                true
+            }
+            RelVal::IntBig(b) => {
+                let _ = write!(out, "{b}");
+                true
+            }
+            RelVal::Bool(b) => {
+                out.push_str(if *b { "true" } else { "false" });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn rel_eq(&self, a: &RelVal<'a>, b: &RelVal<'a>) -> Option<bool> {
+        let id_of = |v: &RelVal<'a>| -> Option<usize> {
+            match v {
+                RelVal::Ref { target_inst, .. } | RelVal::Rec(target_inst) => Some(*target_inst),
+                _ => None,
+            }
+        };
+        if matches!(a, RelVal::Ref { .. }) || matches!(b, RelVal::Ref { .. }) {
+            let ia = id_of(a)?;
+            let ib = id_of(b)?;
+            return Some(ia == ib);
+        }
+        match (a, b) {
+            (RelVal::Null, RelVal::Null) | (RelVal::Absent, RelVal::Absent) => Some(true),
+            (RelVal::Bool(x), RelVal::Bool(y)) => Some(x == y),
+            (RelVal::Str(x), RelVal::Str(y)) => Some(x == y),
+            (RelVal::IntSmall(x), RelVal::IntSmall(y)) => Some(x == y),
+            (RelVal::IntBig(x), RelVal::IntBig(y)) => Some(x == y),
+            (RelVal::IntSmall(x), RelVal::IntBig(y)) | (RelVal::IntBig(y), RelVal::IntSmall(x)) => {
+                Some(&BigInt::from(*x) == y)
+            }
+            (RelVal::Float(x), RelVal::Float(y)) => Some(x == y),
+            (RelVal::Rec(x), RelVal::Rec(y)) => Some(x == y),
+            _ => Some(false),
+        }
+    }
+
+    fn rel_cmp(&self, a: &RelVal<'a>, b: &RelVal<'a>) -> Option<std::cmp::Ordering> {
+        match (a, b) {
+            (RelVal::IntSmall(x), RelVal::IntSmall(y)) => Some(x.cmp(y)),
+            (RelVal::IntBig(x), RelVal::IntBig(y)) => Some(x.cmp(y)),
+            (RelVal::IntSmall(x), RelVal::IntBig(y)) => Some(BigInt::from(*x).cmp(y)),
+            (RelVal::IntBig(x), RelVal::IntSmall(y)) => Some(x.cmp(&BigInt::from(*y))),
+            (RelVal::Float(x), RelVal::Float(y)) => x.partial_cmp(y),
+            (RelVal::Str(x), RelVal::Str(y)) => Some(x.cmp(y)),
+            _ => None,
+        }
+    }
+
+    fn run_passes(&mut self) -> Option<bool> {
+        if self.fallback_needed {
+            return None;
+        }
+        // Pass 2a: Resolve pending ref<T> paths
+        if self.root_container.is_some() {
+            let pending = std::mem::take(&mut self.pending_refs);
+            for pr in pending {
+                match self.resolve_canonical_path(pr.raw_str) {
+                    RelPathRes::Fallback => return None,
+                    RelPathRes::Dangling => {
+                        if !matches!(pr.target, RelPendingTarget::Slot { .. })
+                            && self.plan.any_rec_has_behavior
+                        {
+                            return None;
+                        }
+                        self.push_rel_fail(
+                            pr.tail,
+                            Some(pr.container),
+                            Some(pr.own_seg),
+                            format!("dangling reference {}", pr.raw_str),
+                            "E6002",
+                        );
+                        if let RelPendingTarget::Slot { inst_id, slot_idx } = pr.target {
+                            self.instances[inst_id].slots[slot_idx] = RelVal::Taint;
+                        }
+                    }
+                    RelPathRes::Found(target_inst) => {
+                        if target_inst == usize::MAX
+                            || !pr
+                                .allowed_recs
+                                .get(self.instances[target_inst].rec_id)
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            if !matches!(pr.target, RelPendingTarget::Slot { .. })
+                                && self.plan.any_rec_has_behavior
+                            {
+                                return None;
+                            }
+                            self.push_rel_fail(
+                                pr.tail,
+                                Some(pr.container),
+                                Some(pr.own_seg),
+                                format!(
+                                    "reference target {} does not satisfy expected type",
+                                    pr.raw_str
+                                ),
+                                "E4001",
+                            );
+                            if let RelPendingTarget::Slot { inst_id, slot_idx } = pr.target {
+                                self.instances[inst_id].slots[slot_idx] = RelVal::Taint;
+                            }
+                            continue;
+                        }
+                        let ref_val = RelVal::Ref {
+                            target_inst,
+                            raw_str: Cow::Borrowed(pr.raw_str),
+                        };
+                        match pr.target {
+                            RelPendingTarget::Slot { inst_id, slot_idx } => {
+                                self.instances[inst_id].slots[slot_idx] = ref_val;
+                            }
+                            RelPendingTarget::Arr { arr_id, arr_idx } => {
+                                if self.need_output {
+                                    self.arrs[arr_id].vals[arr_idx] = ref_val;
+                                }
+                            }
+                            RelPendingTarget::Map { map_id, map_pos } => {
+                                if self.need_output {
+                                    self.maps[map_id].vals[map_pos].1 = ref_val;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2b: Force omitted defaults first, then derived slots
+        let num_inst = self.instances.len();
+        for inst_id in 0..num_inst {
+            let rec_id = self.instances[inst_id].rec_id;
+            let dflt_len = self.plan.recs[rec_id].dflt_indices.len();
+            for j in 0..dflt_len {
+                let s_idx = self.plan.recs[rec_id].dflt_indices[j];
+                if matches!(self.instances[inst_id].slots[s_idx], RelVal::UnforcedDflt) {
+                    self.force_slot(inst_id, s_idx);
+                    if self.fallback_needed {
+                        return None;
+                    }
+                }
+            }
+        }
+        for inst_id in 0..num_inst {
+            let rec_id = self.instances[inst_id].rec_id;
+            let der_len = self.plan.recs[rec_id].der_indices.len();
+            for j in 0..der_len {
+                let s_idx = self.plan.recs[rec_id].der_indices[j];
+                if matches!(self.instances[inst_id].slots[s_idx], RelVal::UnforcedDer) {
+                    self.force_slot(inst_id, s_idx);
+                    if self.fallback_needed {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        // Pass 2c: Count ctx.referrers inbound edges once per referrer edge
+        if self.plan.num_edges > 0 && num_inst > 0 {
+            self.edge_counts = vec![0usize; self.plan.num_edges * num_inst];
+            for inst_id in 0..num_inst {
+                let rec_id = self.instances[inst_id].rec_id;
+                for edge in &self.plan.recs[rec_id].outbound_edges {
+                    if let RelVal::Ref { target_inst, .. } =
+                        self.instances[inst_id].slots[edge.slot_idx]
+                    {
+                        self.edge_counts[edge.edge_idx * num_inst + target_inst] += 1;
+                    }
+                }
+            }
+        }
+
+        // Pass 3: Evaluate Assert and When rules
+        for inst_id in 0..num_inst {
+            let rec_id = self.instances[inst_id].rec_id;
+            let rules = &self.plan.recs[rec_id].rules;
+            for r in rules {
+                match r {
+                    RelRule::Assert(ar) => {
+                        self.run_assert_rule(inst_id, ar);
+                        if self.fallback_needed {
+                            return None;
+                        }
+                    }
+                    RelRule::When { cond, asserts } => {
+                        let cv = self.eval_rel_expr(cond, inst_id);
+                        if matches!(cv, RelVal::Taint) {
+                            continue;
+                        }
+                        if self.fallback_needed {
+                            return None;
+                        }
+                        let RelVal::Bool(b) = cv else {
+                            return None;
+                        };
+                        if b {
+                            for ar in asserts {
+                                self.run_assert_rule(inst_id, ar);
+                                if self.fallback_needed {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(true)
+    }
+
+    fn run_assert_rule(&mut self, inst_id: usize, ar: &RelAssertRule) {
+        let cv = self.eval_rel_expr(&ar.cond, inst_id);
+        if matches!(cv, RelVal::Taint) || self.fallback_needed {
+            return;
+        }
+        let RelVal::Bool(b) = cv else {
+            self.fallback_needed = true;
+            return;
+        };
+        if b {
+            return;
+        }
+        match &ar.diag {
+            RelCompiledDiag::DefaultName(nm) => {
+                let segs = self.copy_rel_segs(Some(RelContainerRef::Rec(inst_id)), None);
+                self.diags.push(FastDiag {
+                    severity: IrSeverity::Error,
+                    id: Some(ar.id.clone()),
+                    message: format!("assert {nm} failed"),
+                    segs,
+                    code: "E6001".into(),
+                });
+            }
+            RelCompiledDiag::Tpl {
+                severity,
+                strs,
+                exprs,
+            } => {
+                let mut msg = strs[0].clone();
+                for (i, sub_ex) in exprs.iter().enumerate() {
+                    let vv = self.eval_rel_expr(sub_ex, inst_id);
+                    if matches!(vv, RelVal::Taint) || self.fallback_needed {
+                        self.fallback_needed = true;
+                        return;
+                    }
+                    if !self.append_rel_str(&vv, &mut msg) {
+                        self.fallback_needed = true;
+                        return;
+                    }
+                    msg.push_str(&strs[i + 1]);
+                }
+                let code = match severity {
+                    IrSeverity::Error => "E6001",
+                    IrSeverity::Warn => "W6001",
+                    IrSeverity::Info => "I6001",
+                };
+                let segs = self.copy_rel_segs(Some(RelContainerRef::Rec(inst_id)), None);
+                self.diags.push(FastDiag {
+                    severity: *severity,
+                    id: Some(ar.id.clone()),
+                    message: msg,
+                    segs,
+                    code: code.into(),
+                });
+            }
+        }
+    }
+
+    fn materialize_core(&self, val: &RelVal<'a>) -> CoreValue {
+        match val {
+            RelVal::Null => CoreValue::Null,
+            RelVal::Bool(b) => CoreValue::Bool(*b),
+            RelVal::IntSmall(i) => CoreValue::Int(BigInt::from(*i)),
+            RelVal::IntBig(b) => CoreValue::Int(b.clone()),
+            RelVal::Float(f) => CoreValue::Float(if *f == 0.0 { 0.0 } else { *f }),
+            RelVal::Str(s) => CoreValue::Str(s.to_string()),
+            RelVal::Ref { raw_str, .. } => CoreValue::Str(raw_str.to_string()),
+            RelVal::Arr(arr_id) => {
+                let arr = &self.arrs[*arr_id];
+                CoreValue::Array(arr.vals.iter().map(|v| self.materialize_core(v)).collect())
+            }
+            RelVal::Map(map_id) => {
+                let mp = &self.maps[*map_id];
+                CoreValue::Object(
+                    mp.vals
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), self.materialize_core(v)))
+                        .collect(),
+                )
+            }
+            RelVal::Rec(inst_id) => {
+                let inst = &self.instances[*inst_id];
+                let rec = &self.plan.recs[inst.rec_id];
+                let mut out = Vec::with_capacity(
+                    inst.input_order.len() + rec.dflt_indices.len() + rec.der_indices.len(),
+                );
+                for item in &inst.input_order {
+                    match item {
+                        RelRecOrderEntry::Slot(s_idx) => {
+                            out.push((
+                                rec.slots[*s_idx].name.clone(),
+                                self.materialize_core(&inst.slots[*s_idx]),
+                            ));
+                        }
+                        RelRecOrderEntry::Extra(k, RelInputRef::Core(v)) => {
+                            out.push(((*k).to_string(), (*v).clone()));
+                        }
+                        #[cfg(feature = "serde")]
+                        RelRecOrderEntry::Extra(k, RelInputRef::Serde(v)) => {
+                            out.push(((*k).to_string(), serde_value_to_core_value(v)));
+                        }
+                    }
+                }
+                for &d_idx in &rec.dflt_indices {
+                    if !inst.supplied_mask[d_idx] {
+                        out.push((
+                            rec.slots[d_idx].name.clone(),
+                            self.materialize_core(&inst.slots[d_idx]),
+                        ));
+                    }
+                }
+                for &der_idx in &rec.der_indices {
+                    out.push((
+                        rec.slots[der_idx].name.clone(),
+                        self.materialize_core(&inst.slots[der_idx]),
+                    ));
+                }
+                CoreValue::Object(out)
+            }
+            RelVal::Absent
+            | RelVal::UnforcedDflt
+            | RelVal::UnforcedDer
+            | RelVal::Forcing
+            | RelVal::Taint => CoreValue::Null,
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    fn materialize_serde(&self, val: &RelVal<'a>) -> Option<serde_json::Value> {
+        match val {
+            RelVal::Null => Some(serde_json::Value::Null),
+            RelVal::Bool(b) => Some(serde_json::Value::Bool(*b)),
+            RelVal::IntSmall(i) => Some(serde_json::Value::Number(serde_json::Number::from(*i))),
+            RelVal::IntBig(b) => {
+                if let Ok(i) = i64::try_from(b) {
+                    Some(serde_json::Value::Number(serde_json::Number::from(i)))
+                } else if let Ok(u) = u64::try_from(b) {
+                    Some(serde_json::Value::Number(serde_json::Number::from(u)))
+                } else {
+                    None
+                }
+            }
+            RelVal::Float(f) => serde_json::Number::from_f64(*f).map(serde_json::Value::Number),
+            RelVal::Str(s) => Some(serde_json::Value::String(s.to_string())),
+            RelVal::Ref { raw_str, .. } => Some(serde_json::Value::String(raw_str.to_string())),
+            RelVal::Arr(arr_id) => {
+                let arr = &self.arrs[*arr_id];
+                let mut out = Vec::with_capacity(arr.vals.len());
+                for v in &arr.vals {
+                    out.push(self.materialize_serde(v)?);
+                }
+                Some(serde_json::Value::Array(out))
+            }
+            RelVal::Map(map_id) => {
+                let mp = &self.maps[*map_id];
+                let mut out = serde_json::Map::with_capacity(mp.vals.len());
+                for (k, v) in &mp.vals {
+                    out.insert((*k).to_string(), self.materialize_serde(v)?);
+                }
+                Some(serde_json::Value::Object(out))
+            }
+            RelVal::Rec(inst_id) => {
+                let inst = &self.instances[*inst_id];
+                let rec = &self.plan.recs[inst.rec_id];
+                let mut out = serde_json::Map::with_capacity(
+                    inst.input_order.len() + rec.dflt_indices.len() + rec.der_indices.len(),
+                );
+                for item in &inst.input_order {
+                    match item {
+                        RelRecOrderEntry::Slot(s_idx) => {
+                            out.insert(
+                                rec.slots[*s_idx].name.clone(),
+                                self.materialize_serde(&inst.slots[*s_idx])?,
+                            );
+                        }
+                        RelRecOrderEntry::Extra(k, RelInputRef::Serde(v)) => {
+                            out.insert((*k).to_string(), (*v).clone());
+                        }
+                        RelRecOrderEntry::Extra(k, RelInputRef::Core(v)) => {
+                            out.insert((*k).to_string(), core_value_to_serde_value(v, &[]).ok()?);
+                        }
+                    }
+                }
+                for &d_idx in &rec.dflt_indices {
+                    if !inst.supplied_mask[d_idx] {
+                        out.insert(
+                            rec.slots[d_idx].name.clone(),
+                            self.materialize_serde(&inst.slots[d_idx])?,
+                        );
+                    }
+                }
+                for &der_idx in &rec.der_indices {
+                    out.insert(
+                        rec.slots[der_idx].name.clone(),
+                        self.materialize_serde(&inst.slots[der_idx])?,
+                    );
+                }
+                Some(serde_json::Value::Object(out))
+            }
+            RelVal::Absent
+            | RelVal::UnforcedDflt
+            | RelVal::UnforcedDer
+            | RelVal::Forcing
+            | RelVal::Taint => None,
+        }
+    }
+}
+
+impl CompiledRelPlan {
+    fn run_core<'a>(
+        &'a self,
+        raw: &'a CoreValue,
+        need_output: bool,
+    ) -> Option<ValidationOutcome<CoreValue>> {
+        let mut st = RelExecState::new(self, need_output);
+        let (root_val, root_c) = st.bind_node_core(raw, self.root, None, None);
+        if st.fallback_needed {
+            return None;
+        }
+        st.root_container = root_c;
+        st.run_passes()?;
+        let (issues, warnings, has_error) = fast_diags_to_issues(std::mem::take(&mut st.diags));
+        if has_error || matches!(root_val, RelVal::Taint) {
+            return Some(ValidationOutcome {
+                ok: false,
+                value: None,
+                issues,
+                warnings,
+            });
+        }
+        let value = if need_output {
+            Some(st.materialize_core(&root_val))
+        } else {
+            None
+        };
+        Some(ValidationOutcome {
+            ok: true,
+            value,
+            warnings,
+            issues,
+        })
+    }
+
+    #[cfg(feature = "serde")]
+    fn run_serde<'a>(
+        &'a self,
+        raw: &'a serde_json::Value,
+        need_output: bool,
+    ) -> Option<ValidationOutcome<serde_json::Value>> {
+        let mut st = RelExecState::new(self, need_output);
+        let (root_val, root_c) = st.bind_node_serde(raw, self.root, None, None);
+        if st.fallback_needed {
+            return None;
+        }
+        st.root_container = root_c;
+        st.run_passes()?;
+        let (issues, warnings, has_error) = fast_diags_to_issues(std::mem::take(&mut st.diags));
+        if has_error || matches!(root_val, RelVal::Taint) {
+            return Some(ValidationOutcome {
+                ok: false,
+                value: None,
+                issues,
+                warnings,
+            });
+        }
+        let value = if need_output {
+            Some(st.materialize_serde(&root_val)?)
+        } else {
+            None
+        };
+        Some(ValidationOutcome {
+            ok: true,
+            value,
+            warnings,
+            issues,
+        })
+    }
+}
+
+fn flatten_union_arms<'a>(
+    schema: &'a SchemaType,
+    schemas_by_name: &'a IndexMap<String, SchemaType>,
+    seen: &mut BTreeSet<usize>,
+    out: &mut Vec<&'a SchemaType>,
+) {
+    let s = resolve_schema_target(schema, schemas_by_name);
+    if !seen.insert(s.ptr_id()) {
+        return;
+    }
+    if s.kind() == HostKindTag::Union {
+        for arm in &s.inner.arms {
+            flatten_union_arms(arm, schemas_by_name, seen, out);
+        }
+    } else {
+        out.push(s);
+    }
+}
+
+fn core_scalar_matches_lit(cv: &CoreValue, lit: &IrScalar) -> bool {
+    match (cv, lit) {
+        (CoreValue::Null, IrScalar::Null) => true,
+        (CoreValue::Bool(a), IrScalar::Bool(b)) => a == b,
+        (CoreValue::Str(a), IrScalar::Str(b)) => a == b,
+        (CoreValue::Int(a), IrScalar::Int(b)) => b.parse::<BigInt>().is_ok_and(|x| &x == a),
+        (CoreValue::Float(a), IrScalar::Float(b)) => b.parse::<f64>().is_ok_and(|x| x == *a),
+        _ => false,
+    }
+}
+
+fn pick_union_object_arm<'a>(
+    schema: &'a SchemaType,
+    entries: &[(String, CoreValue)],
+    schemas_by_name: &'a IndexMap<String, SchemaType>,
+) -> Option<&'a SchemaType> {
+    let mut arms = Vec::new();
+    flatten_union_arms(schema, schemas_by_name, &mut BTreeSet::new(), &mut arms);
+    let obj_arms: Vec<&SchemaType> = arms
+        .into_iter()
+        .filter(|a| matches!(a.kind(), HostKindTag::Object | HostKindTag::Map))
+        .collect();
+    if obj_arms.is_empty() {
+        return None;
+    }
+    let mut matched = Vec::new();
+    for arm in &obj_arms {
+        if arm.kind() != HostKindTag::Object {
+            continue;
+        }
+        let mut ok = true;
+        let mut has_disc = false;
+        for (pname, ps) in &arm.inner.prop_schemas {
+            let target = resolve_schema_target(ps, schemas_by_name);
+            let IrType::Lit(lit) = &target.inner.ir else {
+                continue;
+            };
+            has_disc = true;
+            let Some((_, got)) = entries.iter().find(|(k, _)| k == pname) else {
+                ok = false;
+                break;
+            };
+            if !core_scalar_matches_lit(got, lit) {
+                ok = false;
+                break;
+            }
+        }
+        if ok && has_disc {
+            matched.push(*arm);
+        }
+    }
+    if let Some(first) = matched.first() {
+        return Some(*first);
+    }
+    if obj_arms.len() == 1 {
+        Some(obj_arms[0])
+    } else {
+        None
+    }
+}
+
+fn lookup_member_schema<'a>(
+    s: &'a SchemaType,
+    key: &str,
+    schemas_by_name: &'a IndexMap<String, SchemaType>,
+) -> Option<&'a SchemaType> {
+    if let Some(direct) = s
+        .inner
+        .prop_schemas
+        .get(key)
+        .or(s.inner.val_schema.as_ref())
+    {
+        return Some(direct);
+    }
+    if s.kind() == HostKindTag::Isect {
+        for raw_arm in &s.inner.arms {
+            let arm = resolve_schema_target(raw_arm, schemas_by_name);
+            if let Some(found) = lookup_member_schema(arm, key, schemas_by_name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn pick_array_elem_schema<'a>(
+    s: &'a SchemaType,
+    schemas_by_name: &'a IndexMap<String, SchemaType>,
+) -> Option<&'a SchemaType> {
+    if let Some(elem) = &s.inner.elem_schema {
+        return Some(elem);
+    }
+    if s.kind() == HostKindTag::Union {
+        let mut arms = Vec::new();
+        flatten_union_arms(s, schemas_by_name, &mut BTreeSet::new(), &mut arms);
+        let elems: Vec<&SchemaType> = arms
+            .into_iter()
+            .filter_map(|a| a.inner.elem_schema.as_ref())
+            .collect();
+        if elems.len() == 1 {
+            return Some(elems[0]);
+        }
+    }
+    if s.kind() == HostKindTag::Isect {
+        for raw_arm in &s.inner.arms {
+            let arm = resolve_schema_target(raw_arm, schemas_by_name);
+            if let Some(elem) = &arm.inner.elem_schema {
+                return Some(elem);
+            }
+        }
+    }
+    None
 }
 
 fn core_value_coerce_for_schema(
@@ -4847,7 +9283,14 @@ fn core_value_coerce_for_schema(
     match val {
         CoreValue::Int(b) => {
             if let Some(s) = resolved {
-                if is_float_based(s) && !is_int_based(s) {
+                let wants_float_only = if s.kind() == HostKindTag::Union {
+                    let mut arms = Vec::new();
+                    flatten_union_arms(s, schemas_by_name, &mut BTreeSet::new(), &mut arms);
+                    arms.iter().any(|a| is_float_based(a)) && !arms.iter().any(|a| is_int_based(a))
+                } else {
+                    is_float_based(s) && !is_int_based(s)
+                };
+                if wants_float_only {
                     if let Some(f) = bigint_to_exact_f64(&b) {
                         return CoreValue::Float(f);
                     }
@@ -4856,7 +9299,7 @@ fn core_value_coerce_for_schema(
             CoreValue::Int(b)
         }
         CoreValue::Array(items) => {
-            let elem = resolved.and_then(|s| s.inner.elem_schema.as_ref());
+            let elem = resolved.and_then(|s| pick_array_elem_schema(s, schemas_by_name));
             CoreValue::Array(
                 items
                     .into_iter()
@@ -4865,11 +9308,17 @@ fn core_value_coerce_for_schema(
             )
         }
         CoreValue::Object(entries) => {
+            let eff = resolved.map(|s| {
+                if s.kind() == HostKindTag::Union {
+                    pick_union_object_arm(s, &entries, schemas_by_name).unwrap_or(s)
+                } else {
+                    s
+                }
+            });
             let coerced = entries
                 .into_iter()
                 .map(|(k, v)| {
-                    let mem_schema = resolved
-                        .and_then(|s| s.inner.prop_schemas.get(&k).or(s.inner.val_schema.as_ref()));
+                    let mem_schema = eff.and_then(|s| lookup_member_schema(s, &k, schemas_by_name));
                     (
                         k,
                         core_value_coerce_for_schema(v, mem_schema, schemas_by_name),
@@ -4933,7 +9382,8 @@ pub struct CompiledSchema {
     default_engine_mode: EngineMode,
     /// `true` when every declaration in the schema uses only pure structural checks.
     pub is_pure_structural: bool,
-    fast_root_rt: Option<RT>,
+    fast_plan: Option<Rc<CompiledFastPlan>>,
+    rel_plan: Option<Rc<CompiledRelPlan>>,
     std_opts: StandardOptions,
 }
 
@@ -4963,7 +9413,8 @@ impl CompiledSchema {
             anon_root_name: self.anon_root_name.clone(),
             default_engine_mode: self.default_engine_mode,
             is_pure_structural: self.is_pure_structural,
-            fast_root_rt: self.fast_root_rt.clone(),
+            fast_plan: self.fast_plan.clone(),
+            rel_plan: self.rel_plan.clone(),
             std_opts: options,
         }
     }
@@ -4999,47 +9450,11 @@ impl CompiledSchema {
     }
 
     fn run_fast(&self, raw: &CoreValue) -> ValidationOutcome<CoreValue> {
-        let rt = self.fast_root_rt.as_ref().expect("fast_root_rt");
+        let plan = self.fast_plan.as_ref().expect("fast_plan");
         let mut fast_diags = Vec::new();
-        let out_val = validate_fast(raw, rt, &[], &mut fast_diags);
-        if !fast_diags.is_empty() {
-            let as_sem_diags: Vec<Diag> = fast_diags
-                .into_iter()
-                .map(|d| {
-                    let mut segs = Vec::with_capacity(d.segs.len() + 1);
-                    segs.push(Seg::Name(Rc::from("$")));
-                    segs.extend(d.segs);
-                    Diag {
-                        severity: d.severity.as_str().to_string(),
-                        id: d.id,
-                        message: d.message,
-                        path: path_str(&segs, None),
-                        code: Some(d.code),
-                        loc: None,
-                        by: None,
-                    }
-                })
-                .collect();
-            let sorted = sort_diags(as_sem_diags);
-            let issues: Vec<SchemaIssue> = sorted
-                .into_iter()
-                .map(|sd| {
-                    let decl_path = normalize_trace_path(&sd.path, None);
-                    SchemaIssue {
-                        code: sd.code,
-                        id: sd.id,
-                        severity: IrSeverity::parse_str(&sd.severity).unwrap_or(IrSeverity::Error),
-                        message: sd.message,
-                        path: normalize_path_segments(&sd.path, None),
-                        decl_path,
-                    }
-                })
-                .collect();
-            let warnings = issues
-                .iter()
-                .filter(|i| i.severity != IrSeverity::Error)
-                .cloned()
-                .collect();
+        let out_val = plan.validate(raw, &mut fast_diags);
+        let (issues, warnings, has_error) = fast_diags_to_issues(fast_diags);
+        if has_error {
             return ValidationOutcome {
                 ok: false,
                 value: None,
@@ -5049,9 +9464,9 @@ impl CompiledSchema {
         }
         ValidationOutcome {
             ok: true,
-            value: out_val.ok(),
-            warnings: Vec::new(),
-            issues: Vec::new(),
+            value: out_val,
+            warnings,
+            issues,
         }
     }
 
@@ -5062,7 +9477,7 @@ impl CompiledSchema {
             inputs,
             outputs: vec!["__value".to_string()],
         };
-        let res = self.compiled_model.evaluate(&opts);
+        let res = self.compiled_model.evaluate_value_only(&opts);
         let issues: Vec<SchemaIssue> = res
             .diagnostics
             .iter()
@@ -5097,17 +9512,22 @@ impl CompiledSchema {
         input: impl IntoCoreValue,
         options: Option<&ParseOptions>,
     ) -> ValidationOutcome<CoreValue> {
-        let coerced = core_value_coerce_for_schema(
-            input.into_core_value(),
-            Some(&self.root_schema),
-            &self.schemas_by_name,
-        );
         let mode = options
             .and_then(|o| o.engine_mode)
             .unwrap_or(self.default_engine_mode);
-        if mode == EngineMode::Auto && self.is_pure_structural && self.fast_root_rt.is_some() {
-            return self.run_fast(&coerced);
+        let raw = input.into_core_value();
+        if mode == EngineMode::Auto && self.is_pure_structural && self.fast_plan.is_some() {
+            return self.run_fast(&raw);
         }
+        if mode == EngineMode::Auto && !self.is_pure_structural {
+            if let Some(rel) = &self.rel_plan {
+                if let Some(res) = rel.run_core(&raw, true) {
+                    return res;
+                }
+            }
+        }
+        let coerced =
+            core_value_coerce_for_schema(raw, Some(&self.root_schema), &self.schemas_by_name);
         self.run_core(CoreInput::Value(coerced))
     }
 
@@ -5143,6 +9563,65 @@ impl CompiledSchema {
         self.safe_parse(input, options).issues
     }
 
+    /// Zero-cloning boolean validity check over an existing [`CoreValue`] reference.
+    pub fn check_ref(&self, input: &CoreValue, options: Option<&ParseOptions>) -> bool {
+        let mode = options
+            .and_then(|o| o.engine_mode)
+            .unwrap_or(self.default_engine_mode);
+        if mode == EngineMode::Auto {
+            if self.is_pure_structural {
+                if let Some(plan) = &self.fast_plan {
+                    return plan.check(input);
+                }
+            } else if let Some(rel) = &self.rel_plan {
+                if let Some(res) = rel.run_core(input, false) {
+                    return res.ok && !(self.std_opts.fail_on_warn && !res.warnings.is_empty());
+                }
+            }
+        }
+        let res = self.safe_parse(input.clone(), options);
+        res.ok && !(self.std_opts.fail_on_warn && !res.warnings.is_empty())
+    }
+
+    /// Return `true` when `input` passes validation without blocking diagnostics.
+    pub fn check(&self, input: impl IntoCoreValue, options: Option<&ParseOptions>) -> bool {
+        let cv = input.into_core_value();
+        self.check_ref(&cv, options)
+    }
+
+    /// Assert that `input` is valid, returning [`SchemaError`] with structured diagnostics if invalid.
+    pub fn assert_valid(
+        &self,
+        input: impl IntoCoreValue,
+        options: Option<&ParseOptions>,
+    ) -> Result<(), SchemaError> {
+        let cv = input.into_core_value();
+        let mode = options
+            .and_then(|o| o.engine_mode)
+            .unwrap_or(self.default_engine_mode);
+        if mode == EngineMode::Auto {
+            if self.is_pure_structural {
+                if let Some(plan) = &self.fast_plan {
+                    if plan.check(&cv) {
+                        return Ok(());
+                    }
+                }
+            } else if let Some(rel) = &self.rel_plan {
+                if let Some(res) = rel.run_core(&cv, false) {
+                    if !res.ok || (self.std_opts.fail_on_warn && !res.warnings.is_empty()) {
+                        return Err(SchemaError::new(res.issues, None));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let res = self.safe_parse(cv, options);
+        if !res.ok || (self.std_opts.fail_on_warn && !res.warnings.is_empty()) {
+            return Err(SchemaError::new(res.issues, None));
+        }
+        Ok(())
+    }
+
     /// Non-throwing validation & evaluation of a raw JSON text payload.
     pub fn safe_parse_json(
         &self,
@@ -5152,7 +9631,10 @@ impl CompiledSchema {
         let mode = options
             .and_then(|o| o.engine_mode)
             .unwrap_or(self.default_engine_mode);
-        if mode == EngineMode::Auto && self.is_pure_structural && self.fast_root_rt.is_some() {
+        if mode == EngineMode::Auto
+            && ((self.is_pure_structural && self.fast_plan.is_some())
+                || (!self.is_pure_structural && self.rel_plan.is_some()))
+        {
             let parsed = validate_json_rfc8259(json_text)
                 .and_then(|()| read_json(json_text).map_err(fail_msg));
             let raw = match parsed {
@@ -5190,7 +9672,14 @@ impl CompiledSchema {
                     warnings: Vec::new(),
                 };
             };
-            return self.run_fast(&cv);
+            if self.is_pure_structural && self.fast_plan.is_some() {
+                return self.run_fast(&cv);
+            }
+            if let Some(rel) = &self.rel_plan {
+                if let Some(res) = rel.run_core(&cv, true) {
+                    return res;
+                }
+            }
         }
         self.run_core(CoreInput::Json(json_text.to_string()))
     }
@@ -5372,12 +9861,160 @@ pub fn core_value_to_serde_value(
 
 #[cfg(feature = "serde")]
 impl CompiledSchema {
+    /// Zero-allocation boolean validity check directly over a `serde_json::Value`.
+    pub fn check_serde(&self, value: &serde_json::Value, options: Option<&ParseOptions>) -> bool {
+        let mode = options
+            .and_then(|o| o.engine_mode)
+            .unwrap_or(self.default_engine_mode);
+        if mode == EngineMode::Auto {
+            if self.is_pure_structural {
+                if let Some(plan) = &self.fast_plan {
+                    return plan.check_serde(value);
+                }
+            } else if let Some(rel) = &self.rel_plan {
+                if let Some(res) = rel.run_serde(value, false) {
+                    return res.ok && !(self.std_opts.fail_on_warn && !res.warnings.is_empty());
+                }
+            }
+        }
+        let res = self.safe_parse(serde_value_to_core_value(value), options);
+        res.ok && !(self.std_opts.fail_on_warn && !res.warnings.is_empty())
+    }
+
+    /// Assert that a `serde_json::Value` is valid, returning [`SchemaError`] on error without cloning valid structural inputs.
+    pub fn assert_serde(
+        &self,
+        value: &serde_json::Value,
+        options: Option<&ParseOptions>,
+    ) -> Result<(), SchemaError> {
+        let mode = options
+            .and_then(|o| o.engine_mode)
+            .unwrap_or(self.default_engine_mode);
+        if mode == EngineMode::Auto {
+            if self.is_pure_structural {
+                if let Some(plan) = &self.fast_plan {
+                    if plan.check_serde(value) {
+                        return Ok(());
+                    }
+                    let res = self.safe_parse_serde(value, options);
+                    if !res.ok {
+                        return Err(SchemaError::new(res.issues, None));
+                    }
+                    return Ok(());
+                }
+            } else if let Some(rel) = &self.rel_plan {
+                if let Some(res) = rel.run_serde(value, false) {
+                    if !res.ok || (self.std_opts.fail_on_warn && !res.warnings.is_empty()) {
+                        return Err(SchemaError::new(res.issues, None));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let res = self.safe_parse(serde_value_to_core_value(value), options);
+        if !res.ok || (self.std_opts.fail_on_warn && !res.warnings.is_empty()) {
+            return Err(SchemaError::new(res.issues, None));
+        }
+        Ok(())
+    }
+
+    /// Validate and normalize a [`serde_json::Value`] without round-tripping through [`CoreValue`] when a fast plan applies.
+    pub fn safe_parse_serde(
+        &self,
+        value: &serde_json::Value,
+        options: Option<&ParseOptions>,
+    ) -> ValidationOutcome<serde_json::Value> {
+        let mode = options
+            .and_then(|o| o.engine_mode)
+            .unwrap_or(self.default_engine_mode);
+        if mode == EngineMode::Auto {
+            if self.is_pure_structural {
+                if let Some(plan) = &self.fast_plan {
+                    if plan.check_serde(value) {
+                        return ValidationOutcome {
+                            ok: true,
+                            value: Some(plan.normalize_serde(value)),
+                            warnings: Vec::new(),
+                            issues: Vec::new(),
+                        };
+                    }
+                    let mut fast_diags = Vec::new();
+                    let out_val = plan.validate_serde(value, &mut fast_diags);
+                    let (issues, warnings, has_error) = fast_diags_to_issues(fast_diags);
+                    if has_error || out_val.is_none() {
+                        return ValidationOutcome {
+                            ok: false,
+                            value: None,
+                            issues,
+                            warnings,
+                        };
+                    }
+                    return ValidationOutcome {
+                        ok: true,
+                        value: out_val,
+                        warnings,
+                        issues,
+                    };
+                }
+            } else if let Some(rel) = &self.rel_plan {
+                if let Some(res) = rel.run_serde(value, true) {
+                    return res;
+                }
+            }
+        }
+        let res = self.safe_parse(serde_value_to_core_value(value), options);
+        if !res.ok {
+            return ValidationOutcome {
+                ok: false,
+                value: None,
+                issues: res.issues,
+                warnings: res.warnings,
+            };
+        }
+        let out = res.value.expect("ok validation produces value");
+        match core_value_to_serde_value(&out, &[]) {
+            Ok(sv) => ValidationOutcome {
+                ok: true,
+                value: Some(sv),
+                warnings: res.warnings,
+                issues: res.issues,
+            },
+            Err(issue) => {
+                let mut issues = res.issues;
+                issues.push(issue);
+                ValidationOutcome {
+                    ok: false,
+                    value: None,
+                    issues,
+                    warnings: res.warnings,
+                }
+            }
+        }
+    }
+
     /// Validate a `serde_json::Value` document and return normalized issues.
     pub fn validate_serde(
         &self,
         value: &serde_json::Value,
         options: Option<&ParseOptions>,
     ) -> Vec<SchemaIssue> {
+        let mode = options
+            .and_then(|o| o.engine_mode)
+            .unwrap_or(self.default_engine_mode);
+        if mode == EngineMode::Auto {
+            if self.is_pure_structural {
+                if let Some(plan) = &self.fast_plan {
+                    if plan.check_serde(value) {
+                        return Vec::new();
+                    }
+                    return self.safe_parse_serde(value, options).issues;
+                }
+            } else if let Some(rel) = &self.rel_plan {
+                if let Some(res) = rel.run_serde(value, false) {
+                    return res.issues;
+                }
+            }
+        }
         self.safe_parse(serde_value_to_core_value(value), options)
             .issues
     }
@@ -5388,6 +10025,16 @@ impl CompiledSchema {
         value: &serde_json::Value,
         options: Option<&ParseOptions>,
     ) -> Result<serde_json::Value, SchemaError> {
+        let mode = options
+            .and_then(|o| o.engine_mode)
+            .unwrap_or(self.default_engine_mode);
+        if mode == EngineMode::Auto && (self.fast_plan.is_some() || self.rel_plan.is_some()) {
+            let res = self.safe_parse_serde(value, options);
+            if !res.ok {
+                return Err(SchemaError::new(res.issues, None));
+            }
+            return Ok(res.value.expect("ok validation produces value"));
+        }
         let out = self.parse(serde_value_to_core_value(value), options)?;
         core_value_to_serde_value(&out, &[]).map_err(|issue| SchemaError::new(vec![issue], None))
     }
@@ -5398,6 +10045,59 @@ impl CompiledSchema {
         value: &serde_json::Value,
         options: Option<&ParseOptions>,
     ) -> Result<T, SchemaError> {
+        let mode = options
+            .and_then(|o| o.engine_mode)
+            .unwrap_or(self.default_engine_mode);
+        if mode == EngineMode::Auto {
+            if self.is_pure_structural {
+                if let Some(plan) = &self.fast_plan {
+                    if plan.check_serde(value) {
+                        return T::deserialize(value).map_err(|err| {
+                            SchemaError::new(
+                                vec![decode_issue(
+                                    Some("E4001"),
+                                    format!("serde decode error: {err}"),
+                                    &[],
+                                )],
+                                None,
+                            )
+                        });
+                    }
+                    let res = self.safe_parse_serde(value, options);
+                    if !res.ok {
+                        return Err(SchemaError::new(res.issues, None));
+                    }
+                    let sv = res.value.expect("ok validation produces value");
+                    return serde_json::from_value(sv).map_err(|err| {
+                        SchemaError::new(
+                            vec![decode_issue(
+                                Some("E4001"),
+                                format!("serde decode error: {err}"),
+                                &[],
+                            )],
+                            None,
+                        )
+                    });
+                }
+            } else if let Some(rel) = &self.rel_plan {
+                if let Some(res) = rel.run_serde(value, true) {
+                    if !res.ok {
+                        return Err(SchemaError::new(res.issues, None));
+                    }
+                    let sv = res.value.expect("ok validation produces value");
+                    return serde_json::from_value(sv).map_err(|err| {
+                        SchemaError::new(
+                            vec![decode_issue(
+                                Some("E4001"),
+                                format!("serde decode error: {err}"),
+                                &[],
+                            )],
+                            None,
+                        )
+                    });
+                }
+            }
+        }
         let out = self.parse(serde_value_to_core_value(value), options)?;
         let sv = core_value_to_serde_value(&out, &[])
             .map_err(|issue| SchemaError::new(vec![issue], None))?;
@@ -5469,10 +10169,17 @@ impl TypeCompiler {
             return Err(SchemaError::new(issues, Some(msg)));
         }
         let pure = is_pure_structural_envelope(&bundle.envelope);
-        let fast_root_rt = if pure {
-            model.resolve_input_rt("__value")
+        let fast_plan = if pure {
+            model
+                .resolve_input_rt("__value")
+                .map(|rt| Rc::new(FastCompiler::compile(&rt)))
         } else {
             None
+        };
+        let rel_plan = if pure {
+            None
+        } else {
+            compile_rel_plan(&model).map(Rc::new)
         };
         Ok(CompiledSchema {
             compiled_model: model,
@@ -5482,7 +10189,8 @@ impl TypeCompiler {
             anon_root_name: bundle.anon_root_name,
             default_engine_mode: engine_mode,
             is_pure_structural: pure,
-            fast_root_rt,
+            fast_plan,
+            rel_plan,
             std_opts: StandardOptions::default(),
         })
     }

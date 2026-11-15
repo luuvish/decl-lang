@@ -672,37 +672,37 @@ Following the pattern of `tests/api/` and `tests/ir/` ([tests/README.md](../../t
   4. **Service Graph relational validation & identity**: valid derivation (`endpoint`, `inbound_count`, `high_ports`), `self_link` error (`E6001`), distinct-place identity (`$.services[0]` vs `$.services[1]` with equal content + `resolveRef`), `W6001` warning (`failOnWarn` false vs true), `E4005` derived mismatch, `E4006` hidden supplied.
   5. **Bidirectional JSON Schema & Loss policy**: `lossPolicy: 'report'` sorting (`SchemaLoss[]`), `lossPolicy: 'strict'` raising `SchemaLossError` cleanly, `lossPolicy: 'embed'` emitting `x-decl-*` + `fromJsonSchema` reconstructing byte-identical normalized `decl-ir/v1` (`fidelity: 'exact'`), plus foreign non-portable regex rejection (`E4119`).
   6. **Forward/reverse dependency inspection**: byte-identical `dependencies()` (`nodes`, `edges` covering `'type'`, `'bound'`, `'ref'`, `'referrers'`, `'when'`, and `'diagnostic'`, plus `forward`, `reverse`, `forwardTransitive`, `reverseTransitive`), `depsOf()` / `dependentsOf()`, and `traceDependencies()` runtime traces (covering `instances`, `instancesByType`, `refs`, `outboundRefs`, `inboundRefs`, `constraints`, and per-constraint `assert:path#name` `forward` / `reverse` maps) across TS, Rust, and Python on the Service Graph.
+  7. **`moltar`-aligned validation modes (`moltar_modes`)**: `moltar_nested_validation_modes` exercises union-arm propagation and the five structural validation modes (`assert_loose`, `assert_strict`, `parse_open`, `parse_strict`, `invalid_strict`) across TS, Rust, and Python.
 
 ### 6.2 In-repository synthetic validator benchmark (`tests/benchmarks/validator.json`)
 
 Matches [tests/benchmarks/README.md](../../tests/benchmarks/README.md) with zero external packages:
-- Manifest: `tests/benchmarks/validator.json` defining self-contained `structural_config` (`auto` vs `core`) and `service_graph` (`CompiledModel` cached vs uncached) workloads at sizes `N = 100` and `N = 1000`.
-- Drivers: `decl-ts/scripts/validator-bench.ts`, `decl-rs/examples/vbench.rs`, `decl-py/scripts/validator_bench.py`, checking canonical output hashes and diagnostics on every timed iteration.
+- Manifest: `tests/benchmarks/validator.json` defining self-contained `moltar_structural` (`assert_loose`, `assert_strict`, `parse_open_auto`, `parse_strict_auto`, `parse_strict_core`, `invalid_strict_auto`) and `service_graph` (`CompiledModel` cached vs uncached) workloads at sizes `N = 100` and `N = 1000` (Service Graph capped at `min(N, 200)` topologies).
+- Drivers: `decl-ts/scripts/validator-bench.ts`, `decl-rs/examples/vbench.rs` (including optional `--features serde` paths), and `decl-py/scripts/validator_bench.py`, checking accepted/rejected counts, warnings, and derived fields on every timed iteration.
 
 ### 6.3 Isolated external competitive comparison campaign (Work Package F)
 
-Third-party comparison libraries and raw benchmark artifacts remain strictly outside git in `../decl-analysis/stage2-compare/`, executed via `tests/benchmarks/compare.py` ([COMPARE.md](../../tests/benchmarks/COMPARE.md)):
+Third-party comparison libraries and raw benchmark artifacts remain strictly outside git in `../decl-analysis/stage2-compare/`, executed via both `tests/benchmarks/compare.py` ([COMPARE.md](../../tests/benchmarks/COMPARE.md), Series A process runs) and warm in-process drivers (Series B):
 
-1. **Preflight**: `python3 tests/benchmarks/compare_test.py -v` passes before timing.
+1. **Preflight**: `python3 tests/benchmarks/compare_test.py -v` passes before timing, and `../decl-analysis/stage2-compare/preflight.py` verifies 100% boolean verdict, `W6001` warning count, and derived `url` equivalence across all 11 engine/library variants while recording the `moltar` `parseSafe` extra-key stripping vs Decl Specification §3.10 `open` preservation boundary.
 2. **Workloads & candidates across [05. Semantic Core Strategy §6.4](05_semantic_core_strategy.md#64-comparison-experiments)**:
-   - **Workload W1 (Plain Structural Config, `N = 100` and `N = 1000`, valid + multi-error batches)**:
-     - TypeScript: `decl-lang` (`TypeCompiler` `auto` & `core`), **Zod**, **TypeBox** (`TypeCompiler`), and **Typia** (explicitly contrasting Typia's build-time `tsc` transformer AOT requirement vs `decl-lang`'s zero-plugin runtime `TypeCompiler` structural fast path + Standard Schema integration).
-     - Python: `decl-lang`, **Pydantic v2**.
-     - Rust: `decl-lang`, **`serde` + manual/`validator` check** (dedicated Cargo `--target-dir`).
-   - **Workload W2 (Relational & Derived Service Graph)**:
-     - Same Service Graph model (`default`s, derived `endpoint`, `$referrers` `inbound_count`, `ref<Service>` with equal-content distinct-place identity, `self_link` error, `scaled` warning).
-     - Compares **authoring + imperative workaround LOC**, **edge-case correctness** (dangling/non-canonical paths, identical-content targets, derived mismatch detection), and **paired warm/fresh-process latency & peak RSS** via `compare.py` (`warmups: 1`, `samples: 5`, AB/BA process rotation, SHA-256 frozen artifacts, common payload/diagnostic preflight).
-3. **Summary publication**: Domain-neutral measurements and explicit performance/ergonomic limits are summarized in [docs/PERFORMANCE.md](../PERFORMANCE.md).
+   - **Workload W1 (`moltar` nested `Fixture`, `N = 1000` across 5 modes: `assert_loose`, `assert_strict`, `parse_open`, `parse_strict`, `invalid_strict`)**:
+     - TypeScript (`v24.21.0`): `decl-lang` (`TypeCompiler` `auto` & `core`), **TypeBox** `0.34.52`, **Typia** `15.4.1` (AOT-compiled via `ttsc` with `typescript@7.0.2`), and **Zod** `4.6.7`.
+     - Python (`3.12.14`): `decl-lang` (`auto` & `core`), **Pydantic v2** `2.14.3` (`pydantic-core` `2.50.4`).
+     - Rust (`1.97.1`): `decl-lang` (`CoreValue` & `serde_json::Value`, `auto` & `core`), **`serde` `1.0.229` (`serde_json`)** in an external isolated `--target-dir`.
+   - **Workload W2 (`Service Graph`, `200` cyclic topologies)**:
+     - Compares **authoring + workaround LOC**, **feature capability matrix** (`ref<T>`, `$referrers`, non-fatal `W6001` warnings, `When`, derived `url`, JSON Schema export, dependency graph tracing), **Series A one-shot process latency & child `maxrss`** via `compare.py` (`warmups: 1`, `samples: 5`, rotated process order, SHA-256 frozen manifests), and **Series B warm in-process throughput** (`warmups: 2`, `samples: 9`).
+3. **Summary publication**: Domain-neutral measurements and explicit performance/ergonomic limits are recorded in [docs/PERFORMANCE.md](../PERFORMANCE.md#50-stage-2-schema-validators-and-cross-library-comparisons-2026-11-15).
 
 ---
 
 ## 7. Implementation sequence and Stage 2 exit criteria matrix
 
-Once this design is approved, implementation runs in three gated steps:
+Implemented in three gated steps:
 
-1. **Step 2A — `CompiledModel` caching + TypeScript reference (`decl-ts`) + `tests/schema/` corpus**
-2. **Step 2B — Rust (`decl-rs`) & Python (`decl-py`) ports + `differential.py` parity gate (`make format && make lint && make site && make verify`)**
-3. **Step 2C — In-repo `validator.json` benchmarks + isolated Work Package F `compare.py` campaign (`../decl-analysis/stage2-compare/`) & [docs/PERFORMANCE.md](../PERFORMANCE.md) summary**
+1. **Step 2A — `CompiledModel` caching + TypeScript reference (`decl-ts`) + `tests/schema/` corpus** — Completed.
+2. **Step 2B — Rust (`decl-rs`) & Python (`decl-py`) ports + `differential.py` parity gate (`make format && make lint && make site && make verify`)** — Completed.
+3. **Step 2C — In-repo `validator.json` benchmarks + isolated Work Package F `compare.py` & warm comparison (`../decl-analysis/stage2-compare/`) & [docs/PERFORMANCE.md](../PERFORMANCE.md) summary** — Completed.
 
 ### Stage 2 exit criteria verification matrix
 

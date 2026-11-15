@@ -76,5 +76,13 @@ export default tseslint.config(
     ...tseslint.configs.disableTypeChecked,
     languageOptions: { globals: globals.node, parserOptions: { projectService: false } },
   },
+  {
+    // `compileFastJit` compiles sanitized IR-derived structural validators via
+    // `new Function`, falling back to closures when blocked by CSP.
+    files: ['decl-ts/src/schema.ts'],
+    rules: {
+      '@typescript-eslint/no-implied-eval': 'off',
+    },
+  },
   prettier,
 );

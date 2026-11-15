@@ -31,5 +31,9 @@
   {
     "name": "dependency_graphs_static_and_runtime",
     "op": "dependency_graphs"
+  },
+  {
+    "name": "moltar_modes_check_and_assert",
+    "op": "moltar_modes"
   }
 ]

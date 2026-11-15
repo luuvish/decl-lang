@@ -57,3 +57,25 @@ checks the boolean result and records prepared/executed query counts. See
 [the performance record](../../docs/PERFORMANCE.md#3-aggregate-observations-have-two-independent-problems)
 for the distinction between aggregate scope and repeated subtree traversal. Timings are diagnostic evidence,
 not CI thresholds.
+
+## Stage 2 schema validator workload
+
+[validator.json](validator.json) defines two Stage 2 schema workloads across
+batch sizes `N = 100` and `N = 1000` (with Service Graph capped at `min(N, 200)`
+topologies per measured sample, two warmups and nine measured samples):
+
+- `moltar_structural`: nested configuration with a discriminated union
+  (`http`/`grpc`) exercising `assert_loose`, `assert_strict`, `parse_open_auto`,
+  `parse_strict_auto`, `parse_strict_core`, and `invalid_strict_auto` (`auto`
+  fast path vs `core` evaluator)
+- `service_graph`: cyclic `Topology` (`services` map + `links` array) with
+  `ref<T>`, forward-declared `$referrers` (`W6001` warning), `When`, and derived
+  `url`, comparing `cached_compile` vs `uncached_compile` (`CompiledModel` reuse)
+
+The per-language drivers verify accept/reject counts, warning counts, and derived
+outputs on every measured iteration:
+
+- TypeScript: `node decl-ts/scripts/validator-bench.ts`
+- Python: `decl-py/.venv/bin/python decl-py/scripts/validator_bench.py`
+- Rust (`CoreValue`): `cargo run --release --example vbench`
+- Rust (`CoreValue` + `serde_json::Value`): `cargo run --release --features serde --example vbench`

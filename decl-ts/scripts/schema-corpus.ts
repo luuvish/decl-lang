@@ -10,6 +10,7 @@ import {
   Assert,
   Diagnostic,
   Expr,
+  SchemaError,
   SchemaLossError,
   Type,
   TypeCompiler,
@@ -736,6 +737,140 @@ function runDependencyGraphs(c: Case): Answer {
   };
 }
 
+function buildMoltarFixture(open: boolean) {
+  return TypeCompiler.compile(
+    Type.Object(
+      {
+        number: Type.Number(),
+        negNumber: Type.Number(),
+        maxNumber: Type.Number(),
+        string: Type.String(),
+        longString: Type.String(),
+        boolean: Type.Boolean(),
+        deeplyNested: Type.Object(
+          {
+            foo: Type.String(),
+            num: Type.Number(),
+            bool: Type.Boolean(),
+          },
+          { name: 'DeeplyNested', additionalProperties: open },
+        ),
+      },
+      { name: 'Fixture', additionalProperties: open },
+    ),
+  );
+}
+
+function captureAssertIssues(fn: () => void): unknown[] {
+  try {
+    fn();
+    return [];
+  } catch (err) {
+    if (err instanceof SchemaError) return err.issues;
+    throw err;
+  }
+}
+
+function runMoltarModes(c: Case): Answer {
+  const loose = buildMoltarFixture(true);
+  const strict = buildMoltarFixture(false);
+
+  const validExact = {
+    number: 1.25,
+    negNumber: -3.5,
+    maxNumber: 99.75,
+    string: 'alpha',
+    longString: 'omega-long',
+    boolean: true,
+    deeplyNested: { foo: 'bar', num: 0.5, bool: false },
+  };
+  const validExtra = {
+    number: 1.25,
+    negNumber: -3.5,
+    maxNumber: 99.75,
+    string: 'alpha',
+    longString: 'omega-long',
+    boolean: true,
+    deeplyNested: { foo: 'bar', num: 0.5, bool: false, extraNested: 42 },
+    extraRoot: 'keep',
+  };
+  const invalidWrongType = {
+    number: 1.25,
+    negNumber: -3.5,
+    maxNumber: 99.75,
+    string: 'alpha',
+    longString: 'omega-long',
+    boolean: true,
+    deeplyNested: { foo: 'bar', num: 'not-a-number', bool: false },
+  };
+  const invalidMissingNested = {
+    number: 1.25,
+    negNumber: -3.5,
+    maxNumber: 99.75,
+    string: 'alpha',
+    longString: 'omega-long',
+    boolean: true,
+    deeplyNested: { foo: 'bar', num: 0.5 },
+  };
+
+  const looseExtraRes = loose.safeParse(validExtra);
+  const looseAssertExtraOk = captureAssertIssues(() => loose.assert(validExtra)).length === 0;
+  const strictAssertExactOk = captureAssertIssues(() => strict.assert(validExact)).length === 0;
+
+  const sg = buildServiceGraphSchema();
+  const sgValid = {
+    services: {
+      api: { host: 'api.local', port: 8443, tls: true },
+      db: { host: 'db.local', port: 5432 },
+    },
+    links: [
+      { source: '$.services["api"]', target: '$.services["db"]' },
+      { source: '$.services["db"]', target: '$.services["api"]' },
+    ],
+  };
+  const sgWarn = {
+    services: {
+      api: { host: 'api.local', port: 8080 },
+      db: { host: 'db.local', port: 5432 },
+    },
+    links: [{ source: '$.services["api"]', target: '$.services["db"]' }],
+  };
+  const sgErr = {
+    services: { api: { host: 'api.local', port: 8080 } },
+    links: [{ source: '$.services["api"]', target: '$.services["missing"]' }],
+  };
+  const sgFailWarn = sg.withStandardOptions({ failOnWarn: true });
+
+  return {
+    name: c.name,
+    loose_is_pure: loose.isPureStructural,
+    strict_is_pure: strict.isPureStructural,
+    loose_check_exact: loose.check(validExact),
+    loose_check_extra: loose.check(validExtra),
+    loose_parse_extra_ok: looseExtraRes.ok,
+    loose_extra_root: looseExtraRes.ok ? (looseExtraRes.value as any).extraRoot : undefined,
+    loose_extra_nested: looseExtraRes.ok
+      ? (looseExtraRes.value as any).deeplyNested.extraNested
+      : undefined,
+    loose_assert_extra_ok: looseAssertExtraOk,
+    strict_check_exact: strict.check(validExact),
+    strict_check_extra: strict.check(validExtra),
+    strict_check_wrong_type: strict.check(invalidWrongType),
+    strict_check_missing: strict.check(invalidMissingNested),
+    strict_assert_exact_ok: strictAssertExactOk,
+    strict_assert_extra_issues: captureAssertIssues(() => strict.assert(validExtra)),
+    strict_assert_wrong_type_issues: captureAssertIssues(() => strict.assert(invalidWrongType)),
+    strict_assert_missing_issues: captureAssertIssues(() => strict.assert(invalidMissingNested)),
+    strict_core_check_exact: strict.check(validExact, { engineMode: 'core' }),
+    strict_core_check_wrong_type: strict.check(invalidWrongType, { engineMode: 'core' }),
+    sg_check_valid: sg.check(sgValid),
+    sg_check_warn_default: sg.check(sgWarn),
+    sg_check_warn_fail: sgFailWarn.check(sgWarn),
+    sg_assert_warn_fail_issues: captureAssertIssues(() => sgFailWarn.assert(sgWarn)),
+    sg_check_error: sg.check(sgErr),
+  };
+}
+
 function runCaseRaw(c: Case): Answer {
   switch (c.op) {
     case 'ir_convergence_service_graph':
@@ -754,6 +889,8 @@ function runCaseRaw(c: Case): Answer {
       return runJsonSchemaForeignImport(c);
     case 'dependency_graphs':
       return runDependencyGraphs(c);
+    case 'moltar_modes':
+      return runMoltarModes(c);
     default:
       throw new Error(`unknown schema corpus op: ${c.op} (${c.name})`);
   }

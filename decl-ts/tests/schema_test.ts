@@ -9,7 +9,11 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   Assert,
   Diagnostic,
+  When,
+  ctx,
+  std,
   Expr,
+  SchemaError,
   Type,
   TypeCompiler,
   tpl,
@@ -262,12 +266,18 @@ check(
     CacheCheck.model().programsCache.compiledSchemas === 0,
 );
 CacheCheck.safeParse({ port: 8080, tag: 'v1' });
+check(
+  'auto mode handles assert schemas without populating CompiledModel.programsCache',
+  CacheCheck.model().programsCache.compiled === 0 &&
+    CacheCheck.model().programsCache.compiledSchemas === 0,
+);
+CacheCheck.safeParse({ port: 8080, tag: 'v1' }, { engineMode: 'core' });
 const compiledAfterFirst = CacheCheck.model().programsCache.compiled;
 const schemasAfterFirst = CacheCheck.model().programsCache.compiledSchemas;
-CacheCheck.safeParse({ port: 9090, tag: 'v2' });
+CacheCheck.safeParse({ port: 9090, tag: 'v2' }, { engineMode: 'core' });
 const compiledAfterSecond = CacheCheck.model().programsCache.compiled;
 const schemasAfterSecond = CacheCheck.model().programsCache.compiledSchemas;
-CacheCheck.safeParse({ port: 7070, tag: 'v3' });
+CacheCheck.safeParse({ port: 7070, tag: 'v3' }, { engineMode: 'core' });
 const compiledAfterThird = CacheCheck.model().programsCache.compiled;
 const schemasAfterThird = CacheCheck.model().programsCache.compiledSchemas;
 check(
@@ -278,6 +288,332 @@ check(
     compiledAfterThird === compiledAfterFirst &&
     schemasAfterSecond === schemasAfterFirst &&
     schemasAfterThird === schemasAfterFirst,
+);
+
+console.log('== schema: CompiledSchema.check and assert ==');
+const GuardSchema = TypeCompiler.compile(
+  Type.Object(
+    {
+      name: Type.String(),
+      opt: Type.Optional(Type.Integer()),
+      big: Type.Optional(Type.BigInt()),
+    },
+    { name: 'GuardRec' },
+  ),
+);
+const maybeOk: unknown = { name: 'alpha', opt: undefined, extra: undefined };
+check('check accepts undefined optional and ignores undefined extra', GuardSchema.check(maybeOk));
+if (GuardSchema.check(maybeOk)) {
+  const _n: string = maybeOk.name;
+  check('type guard narrowed unknown to object with string name', _n === 'alpha');
+}
+check(
+  'check rejects > 2^53 - 1 bigint on unbounded Integer',
+  !GuardSchema.check({ name: 'alpha', opt: 9007199254740992n }),
+);
+check(
+  'check accepts > 2^53 - 1 bigint on Type.BigInt()',
+  GuardSchema.check({ name: 'alpha', big: 9007199254740993n }),
+);
+let assertThrewE5008 = false;
+try {
+  GuardSchema.assert({ name: 'alpha', opt: 9007199254740992n });
+} catch (err) {
+  if (err instanceof SchemaError && err.issues.some((i) => i.code === 'E5008')) {
+    assertThrewE5008 = true;
+  }
+}
+check('assert throws SchemaError with E5008 on unsafe bigint', assertThrewE5008);
+
+const EndpointUnion = TypeCompiler.compile(
+  Type.Union([
+    Type.Object(
+      {
+        kind: Type.Literal('http'),
+        port: Type.Integer({ minimum: 1, maximum: 65535 }),
+        trace: Type.Optional(Type.BigInt()),
+      },
+      { name: 'HttpArm' },
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal('grpc'),
+        socket: Type.String(),
+      },
+      { name: 'GrpcArm' },
+    ),
+  ]),
+);
+const unionSample = { kind: 'http', port: 8080, trace: 9007199254740993n };
+const unionAuto = EndpointUnion.safeParse(unionSample, { engineMode: 'auto' });
+const unionCore = EndpointUnion.safeParse(unionSample, { engineMode: 'core' });
+check(
+  'union object arm propagates int and bigint schemas identically under auto and core',
+  unionAuto.ok &&
+    unionCore.ok &&
+    (unionCore.value as { trace?: unknown }).trace === 9007199254740993n &&
+    (unionAuto.value as { port: number }).port === 8080 &&
+    (unionCore.value as { port: number }).port === 8080,
+);
+
+// Relational Service Graph parity (Default, Derived/tpl, Ref, $referrers, Assert, When, Diagnostic)
+const UnusedServiceDiag = Diagnostic(
+  'unused_service',
+  [{ name: 'name', type: Type.String() }],
+  {
+    severity: 'warn',
+    message: ({ name }) => tpl`unused service ${name}`,
+  },
+);
+const RelService = Type.Object(
+  {
+    host: Type.String({ pattern: '^[a-z0-9.-]+$' }),
+    port: Type.Integer({ minimum: 1, maximum: 65535 }),
+    tls: Type.Default(Type.Boolean(), false),
+  },
+  ($) => ({
+    derived: {
+      url: [Type.String(), tpl`http://${$.host}:${$.port}`],
+    },
+    asserts: [
+      Assert('has_inbound', std.array.count(ctx.referrers('Link', 'to')).gt(0), {
+        diag: UnusedServiceDiag(ctx.key),
+      }),
+    ],
+    when: [
+      When($.tls, [
+        Assert('tls_port', $.port.ne(80), {
+          message: 'tls service must not use port 80',
+        }),
+      ]),
+    ],
+  }),
+  { name: 'Service' },
+);
+const RelLink = Type.Object(
+  {
+    from: Type.Ref(RelService),
+    to: Type.Ref(RelService),
+    weight: Type.Default(Type.Integer({ minimum: 1, maximum: 100 }), 1),
+  },
+  ($) => ({
+    asserts: [
+      Assert('no_self_loop', $.from.ne($.to), {
+        message: 'self-loop disallowed',
+      }),
+    ],
+  }),
+  { name: 'Link' },
+);
+const RelTopology = Type.Object(
+  {
+    services: Type.Map(Type.String(), RelService),
+    links: Type.Array(RelLink),
+  },
+  { name: 'Topology' },
+);
+const CompiledTopology = TypeCompiler.compile({
+  diagnostics: [UnusedServiceDiag],
+  root: RelTopology,
+});
+check('relational topology reports isPureStructural === false', !CompiledTopology.isPureStructural);
+
+const validTopologyDoc = {
+  services: {
+    a: { host: 'api.local', port: 8080 },
+    b: { host: 'db.local', port: 5432, tls: true },
+  },
+  links: [
+    { from: '$.services["a"]', to: '$.services["b"]' },
+    { from: '$.services["b"]', to: '$.services["a"]' },
+  ],
+};
+const topoAuto = CompiledTopology.safeParse(validTopologyDoc, { engineMode: 'auto' });
+const topoCore = CompiledTopology.safeParse(validTopologyDoc, { engineMode: 'core' });
+const topoJsonAuto = CompiledTopology.safeParseJson(JSON.stringify(validTopologyDoc), {
+  engineMode: 'auto',
+});
+check(
+  'relational cyclic service graph matches between auto, safeParseJson, and core',
+  topoAuto.ok &&
+    topoCore.ok &&
+    topoJsonAuto.ok &&
+    topoAuto.issues.length === 0 &&
+    topoAuto.warnings.length === 0 &&
+    isDeepStrictEqual(topoAuto.value, topoCore.value) &&
+    isDeepStrictEqual(topoJsonAuto.value, topoCore.value) &&
+    (topoAuto.value as { services: Record<string, { url: string; tls: boolean }> }).services.a.url ===
+      'http://api.local:8080' &&
+    (topoAuto.value as { services: Record<string, { url: string; tls: boolean }> }).services.a.tls ===
+      false &&
+    CompiledTopology.check(validTopologyDoc, { engineMode: 'auto' }) &&
+    CompiledTopology.check(validTopologyDoc, { engineMode: 'core' }),
+);
+CompiledTopology.assert(validTopologyDoc, { engineMode: 'auto' });
+CompiledTopology.assert(validTopologyDoc, { engineMode: 'core' });
+
+const warnTopologyDoc = {
+  services: {
+    a: { host: 'api.local', port: 8080 },
+    b: { host: 'db.local', port: 5432 },
+  },
+  links: [{ from: '$.services["a"]', to: '$.services["b"]' }],
+};
+const warnAuto = CompiledTopology.safeParse(warnTopologyDoc, { engineMode: 'auto' });
+const warnCore = CompiledTopology.safeParse(warnTopologyDoc, { engineMode: 'core' });
+const strictTopo = CompiledTopology.withStandardOptions({ failOnWarn: true });
+let strictAutoThrew = false;
+try {
+  strictTopo.assert(warnTopologyDoc, { engineMode: 'auto' });
+} catch (err) {
+  strictAutoThrew = err instanceof SchemaError;
+}
+check(
+  'relational W6001 unused_service warning and failOnWarn match between auto and core',
+  warnAuto.ok &&
+    warnCore.ok &&
+    warnAuto.warnings.length === 1 &&
+    warnAuto.warnings[0]?.code === 'W6001' &&
+    warnAuto.warnings[0]?.id === 'Service.has_inbound' &&
+    isDeepStrictEqual(warnAuto.warnings, warnCore.warnings) &&
+    !strictTopo.check(warnTopologyDoc, { engineMode: 'auto' }) &&
+    !strictTopo.check(warnTopologyDoc, { engineMode: 'core' }) &&
+    strictAutoThrew,
+);
+
+const issueSig = (list: readonly { code?: string; path: readonly PropertyKey[]; severity: string }[]) =>
+  list.map((d) => `${d.code ?? ''}|${d.severity}|${d.path.map(String).join('.')}`);
+
+const badRefTopology = {
+  services: {
+    a: { host: 'api.local', port: 8080 },
+    b: { host: 'db.local', port: 5432 },
+  },
+  links: [
+    { from: '$.services["ghost"]', to: '$.services["b"]' },
+    { from: '$["services"]["a"]', to: '$.services["a"]' },
+  ],
+};
+const danglingAuto = CompiledTopology.safeParse(badRefTopology, { engineMode: 'auto' });
+const danglingCore = CompiledTopology.safeParse(badRefTopology, { engineMode: 'core' });
+check(
+  'relational E6002 dangling and non-canonical refs match auto vs core',
+  !danglingAuto.ok &&
+    !danglingCore.ok &&
+    danglingAuto.issues.some((e) => e.code === 'E6002') &&
+    isDeepStrictEqual(issueSig(danglingAuto.issues), issueSig(danglingCore.issues)),
+);
+
+const wrongTargetTopology = {
+  services: {
+    a: { host: 'api.local', port: 8080 },
+    b: { host: 'db.local', port: 5432 },
+  },
+  links: [
+    { from: '$.services["a"]', to: '$.links[0]' },
+    { from: '$.services["b"]', to: '$.services["a"]' },
+  ],
+};
+const wrongTgtAuto = CompiledTopology.safeParse(wrongTargetTopology, { engineMode: 'auto' });
+const wrongTgtCore = CompiledTopology.safeParse(wrongTargetTopology, { engineMode: 'core' });
+check(
+  'relational E4001 wrong ref target type matches auto vs core',
+  !wrongTgtAuto.ok &&
+    !wrongTgtCore.ok &&
+    wrongTgtAuto.issues.some((e) => e.code === 'E4001') &&
+    isDeepStrictEqual(issueSig(wrongTgtAuto.issues), issueSig(wrongTgtCore.issues)),
+);
+
+const assertWhenTopology = {
+  services: {
+    a: { host: 'api.local', port: 80, tls: true },
+  },
+  links: [{ from: '$.services["a"]', to: '$.services["a"]' }],
+};
+const assertAuto = CompiledTopology.safeParse(assertWhenTopology, { engineMode: 'auto' });
+const assertCore = CompiledTopology.safeParse(assertWhenTopology, { engineMode: 'core' });
+check(
+  'relational E6001 no_self_loop and When tls_port match auto vs core',
+  !assertAuto.ok &&
+    !assertCore.ok &&
+    assertAuto.issues.filter((e) => e.code === 'E6001').length === 2 &&
+    isDeepStrictEqual(issueSig(assertAuto.issues), issueSig(assertCore.issues)),
+);
+
+const derivedSuppliedTopology = {
+  services: {
+    a: { host: 'api.local', port: 8080, url: 'http://supplied:1' },
+  },
+  links: [],
+};
+const derivedSupAuto = CompiledTopology.safeParse(derivedSuppliedTopology, { engineMode: 'auto' });
+const derivedSupCore = CompiledTopology.safeParse(derivedSuppliedTopology, { engineMode: 'core' });
+check(
+  'relational E4005 supplied derived member matches auto vs core',
+  !derivedSupAuto.ok &&
+    !derivedSupCore.ok &&
+    derivedSupAuto.issues.some((e) => e.code === 'E4005') &&
+    isDeepStrictEqual(issueSig(derivedSupAuto.issues), issueSig(derivedSupCore.issues)),
+);
+
+// Structural JIT & FastPlan edge cases: -0.0 -> +0.0, open record extras, undefined ignored, closed E4003
+const NegZeroRec = TypeCompiler.compile(
+  Type.Object({
+    num: Type.Number(),
+    lit: Type.Literal(0),
+    rng: Type.Number({ minimum: -1, maximum: 1 }),
+  }),
+);
+const nzInput = { num: -0, lit: -0, rng: -0 };
+const nzAuto = NegZeroRec.safeParse(nzInput, { engineMode: 'auto' });
+const nzCore = NegZeroRec.safeParse(nzInput, { engineMode: 'core' });
+check(
+  'structural JIT normalizes -0.0 to +0.0 across prim, literal, and range',
+  nzAuto.ok &&
+    nzCore.ok &&
+    Object.is((nzAuto.value as { num: number }).num, 0) &&
+    Object.is((nzAuto.value as { lit: number }).lit, 0) &&
+    Object.is((nzAuto.value as { rng: number }).rng, 0) &&
+    isDeepStrictEqual(nzAuto.value, nzCore.value),
+);
+
+const OpenUndefRec = TypeCompiler.compile(
+  Type.Object(
+    {
+      req: Type.String(),
+      opt: Type.Optional(Type.Integer()),
+    },
+    { additionalProperties: true },
+  ),
+);
+const openInput = { req: 'ok', opt: undefined, extra: 42, skipped: undefined };
+const openAuto = OpenUndefRec.safeParse(openInput, { engineMode: 'auto' });
+const openCore = OpenUndefRec.safeParse(openInput, { engineMode: 'core' });
+check(
+  'structural JIT preserves open extras and drops undefined optional and extra keys',
+  openAuto.ok &&
+    openCore.ok &&
+    !('opt' in (openAuto.value as object)) &&
+    !('skipped' in (openAuto.value as object)) &&
+    (openAuto.value as { extra?: unknown }).extra === 42 &&
+    isDeepStrictEqual(openAuto.value, openCore.value),
+);
+
+const ClosedNestedRec = TypeCompiler.compile(
+  Type.Object({
+    a: Type.Integer(),
+    nested: Type.Object({ ok: Type.String() }),
+  }),
+);
+const closedBadInput = { a: 1, nested: { ok: 'yes', extraInner: 1 }, extraTop: 2 };
+const closedAuto = ClosedNestedRec.safeParse(closedBadInput, { engineMode: 'auto' });
+const closedCore = ClosedNestedRec.safeParse(closedBadInput, { engineMode: 'core' });
+check(
+  'structural JIT emits identical sorted E4003 unknown key issues vs core',
+  !closedAuto.ok &&
+    !closedCore.ok &&
+    closedAuto.issues.filter((e) => e.code === 'E4003').length === 2 &&
+    isDeepStrictEqual(issueSig(closedAuto.issues), issueSig(closedCore.issues)),
 );
 
 total();

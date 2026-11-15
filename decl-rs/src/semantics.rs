@@ -3243,28 +3243,36 @@ fn write_path_segment(out: &mut String, s: &Seg, first: bool, rel_root: Option<&
 /// segment (a map key, or a member the dot cannot spell — the canonical walk,
 /// §7.5, decides which is legal where), `[n]` an index.
 pub fn parse_path(s: &str, root_name: &str) -> R<SegPath> {
-    let id_re = Regex::new(r"^[_A-Za-z][_A-Za-z0-9]*").unwrap();
+    fn scan_ident(text: &str) -> Option<&str> {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+            return None;
+        }
+        let mut len = 1;
+        while len < bytes.len() && (bytes[len].is_ascii_alphanumeric() || bytes[len] == b'_') {
+            len += 1;
+        }
+        Some(&text[..len])
+    }
     let mut segs = vec![];
     let mut i = if s.starts_with('$') {
         segs.push(Seg::Name(Rc::from(root_name.to_string())));
         1
     } else {
-        let m = id_re
-            .find(s)
+        let m = scan_ident(s)
             .ok_or(())
             .or_else(|_| err(format!("bad path {s}")))?;
-        segs.push(Seg::Name(Rc::from(m.as_str())));
-        m.end()
+        segs.push(Seg::Name(Rc::from(m)));
+        m.len()
     };
     while i < s.len() {
         let rest = &s[i..];
         if let Some(r) = rest.strip_prefix('.') {
-            let m = id_re
-                .find(r)
+            let m = scan_ident(r)
                 .ok_or(())
                 .or_else(|_| err(format!("bad path {s}")))?;
-            segs.push(Seg::Name(Rc::from(m.as_str())));
-            i += 1 + m.end();
+            segs.push(Seg::Name(Rc::from(m)));
+            i += 1 + m.len();
         } else if rest.starts_with('[') {
             let j = rest
                 .find(']')
@@ -3476,16 +3484,46 @@ pub fn read_json(src: &str) -> R<Value> {
                     *i += 4;
                     return Ok(Value::Null);
                 }
-                static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-                    Regex::new(r"^-?(?:0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?").unwrap()
-                });
-                let m = NUMBER
-                    .captures(rest)
-                    .ok_or(())
-                    .or_else(|_| err(format!("bad JSON at {i}")))?;
-                let whole = m.get(0).unwrap().as_str();
-                *i += whole.len();
-                if m.get(1).is_some() || m.get(2).is_some() {
+                let bytes = &b[*i..];
+                let mut k = 0usize;
+                if bytes.get(k) == Some(&b'-') {
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b'0') {
+                    k += 1;
+                } else if matches!(bytes.get(k), Some(b'1'..=b'9')) {
+                    k += 1;
+                    while matches!(bytes.get(k), Some(b'0'..=b'9')) {
+                        k += 1;
+                    }
+                } else {
+                    return err(format!("bad JSON at {i}"));
+                }
+                let mut is_float = false;
+                if bytes.get(k) == Some(&b'.') && matches!(bytes.get(k + 1), Some(b'0'..=b'9')) {
+                    is_float = true;
+                    k += 2;
+                    while matches!(bytes.get(k), Some(b'0'..=b'9')) {
+                        k += 1;
+                    }
+                }
+                if matches!(bytes.get(k), Some(b'e' | b'E')) {
+                    let mut ek = k + 1;
+                    if matches!(bytes.get(ek), Some(b'+' | b'-')) {
+                        ek += 1;
+                    }
+                    if matches!(bytes.get(ek), Some(b'0'..=b'9')) {
+                        is_float = true;
+                        ek += 1;
+                        while matches!(bytes.get(ek), Some(b'0'..=b'9')) {
+                            ek += 1;
+                        }
+                        k = ek;
+                    }
+                }
+                let whole = &src[*i..*i + k];
+                *i += k;
+                if is_float {
                     Ok(Value::Float(whole.parse::<f64>().unwrap_or(0.0)))
                 } else {
                     Ok(Value::Int(Num::parse_str(whole).unwrap_or_else(Num::zero)))

@@ -11,8 +11,8 @@ and ``CompiledSchema`` backed directly by ``decl-ir/v1`` and cached
 from __future__ import annotations
 
 import ast
-import contextlib
 import dataclasses
+import functools
 import inspect
 import math
 import textwrap
@@ -45,14 +45,17 @@ from .ir import IR_VERSION, canonical_float, parse_json_lossless, validate_ir_en
 from .semantics import ABSENT as _CORE_ABSENT
 from .semantics import (
     Key,
+    cmp_path,
+    dot_spellable,
     is_bool,
     is_float,
     is_int,
     is_str,
+    js_num_str,
     path_str,
     seg_text,
-    sort_diags,
 )
+from .subsume import subsumes
 
 T = TypeVar("T")
 U = TypeVar("U")
@@ -208,7 +211,7 @@ def _lift_scalar_ir(value: Any) -> dict[str, Any]:
             raise ValueError(f"non-finite float literal: {value!r}")
         return {"k": "float", "v": canonical_float(value)}
     if isinstance(value, str):
-        return {"k": "string", "v": value}
+        return {"k": "string", "v": value if type(value) is str else str(value)}
     raise TypeError(f"expected scalar literal, got {type(value).__name__}")
 
 
@@ -2973,13 +2976,28 @@ def _value_eq(a: Any, b: Any) -> bool:
         return a == b
     if is_float(a) and is_float(b):
         return a == b
-    if is_float(a) and is_int(b):
-        return _exact_float(b) and a == float(b)
-    if is_int(a) and is_float(b):
-        return _exact_float(a) and float(a) == b
     if is_str(a) and is_str(b):
         return a == b
     return False
+
+
+def _step_schema_target(
+    cur: SchemaType[Any],
+    schemas_by_name: Mapping[str, SchemaType[Any]] | None = None,
+) -> SchemaType[Any] | None:
+    kind = cur.meta.get("kind")
+    if kind in ("optional", "default", "refine"):
+        return cur.meta.get("inner_schema")
+    if kind == "reftype":
+        hit = cur.meta.get("ref_target")
+        if hit is None and schemas_by_name is not None:
+            rname = cur.meta.get("ref_target_name")
+            if rname:
+                hit = schemas_by_name.get(str(rname))
+        return hit
+    if kind == "nullable":
+        return cur.meta.get("nullable_inner")
+    return None
 
 
 def _resolve_schema_target(
@@ -2988,31 +3006,19 @@ def _resolve_schema_target(
 ) -> SchemaType[Any] | None:
     if schema is None:
         return None
-    cur: SchemaType[Any] | None = schema
-    seen: set[int] = set()
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        kind = cur.meta.get("kind")
-        if kind in ("optional", "default", "refine"):
-            nxt = cur.meta.get("inner_schema")
-            if nxt is not None:
-                cur = nxt
-                continue
-        if kind == "reftype":
-            hit = cur.meta.get("ref_target")
-            if hit is None and schemas_by_name is not None:
-                rname = cur.meta.get("ref_target_name")
-                if rname:
-                    hit = schemas_by_name.get(str(rname))
-            if hit is not None:
-                cur = hit
-                continue
-        if kind == "nullable":
-            nxt = cur.meta.get("nullable_inner")
-            if nxt is not None:
-                cur = nxt
-                continue
-        break
+    cur: SchemaType[Any] = schema
+    for _ in range(8):
+        nxt = _step_schema_target(cur, schemas_by_name)
+        if nxt is None:
+            return cur
+        cur = nxt
+    seen: set[int] = {id(cur)}
+    while True:
+        nxt = _step_schema_target(cur, schemas_by_name)
+        if nxt is None or id(nxt) in seen:
+            break
+        seen.add(id(nxt))
+        cur = nxt
     return cur
 
 
@@ -3220,7 +3226,7 @@ def _host_to_core_value(
             return {"k": "null"}
         return {"k": "float", "v": 0.0 if value == 0.0 else value}
     if isinstance(value, str):
-        return {"k": "string", "v": value}
+        return {"k": "string", "v": value if type(value) is str else str(value)}
     if isinstance(value, QuantityValue):
         raw_val = value["value"]
         if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
@@ -3296,11 +3302,12 @@ def _host_to_core_value(
                 if host_issues is not None:
                     host_issues.append(_make_host_issue("expected string map key", segs))
                 continue
-            cs = prop_map.get(k) or val_schema
-            seg: Any = Key(k) if is_map else k
+            ks = k if type(k) is str else str(k)
+            cs = prop_map.get(ks) or val_schema
+            seg: Any = Key(ks) if is_map else ks
             entries.append(
                 (
-                    k,
+                    ks,
                     _host_to_core_value(
                         v,
                         cs,
@@ -3383,11 +3390,10 @@ def _check_precision_limits(
             _check_precision_limits(val, arm, schemas_by_name, max_int_bits, segs, issues)
 
 
-# ---------------- Pure structural fast validator ----------------
+# ---------------- Pure structural fast plan ----------------
 
-
-class _FastTaint(Exception):
-    pass
+_FAST_TAINT = object()
+_FAST_MISSING = object()
 
 
 def _fast_leaf_recs(rt: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -3402,10 +3408,275 @@ def _fast_leaf_recs(rt: Mapping[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
-def _fast_kind_matches(raw: Any, rt: Mapping[str, Any], *, from_json: bool) -> bool:
+def _collect_union_obj_schemas(
+    schema: SchemaType[Any] | None,
+    schemas_by_name: Mapping[str, SchemaType[Any]],
+    out: dict[str, SchemaType[Any]],
+    seen: set[int] | None = None,
+) -> None:
+    if schema is None:
+        return
+    if seen is None:
+        seen = set()
+    if id(schema) in seen:
+        return
+    seen.add(id(schema))
+    resolved = _resolve_schema_target(schema, schemas_by_name)
+    if resolved is None:
+        return
+    kind = resolved.meta.get("kind")
+    if kind == "union":
+        for arm in resolved.meta.get("arms") or ():
+            _collect_union_obj_schemas(arm, schemas_by_name, out, seen)
+    elif kind == "object" and resolved.meta.get("name"):
+        out[str(resolved.meta["name"])] = resolved
+
+
+def _fast_lit_str(v: Any) -> str:
+    if v is None:
+        return "null"
+    if is_bool(v):
+        return "true" if v else "false"
+    if is_str(v):
+        escaped = (
+            str(v)
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+        )
+        return f'"{escaped}"'
+    return str(v)
+
+
+def _extract_fast_tail(rt: Mapping[str, Any]) -> tuple[str | None, str] | None:
+    tail = rt.get("tail")
+    if isinstance(tail, Mapping) and tail.get("t") == "inline":
+        txt = "".join(part for part in tail.get("template", ()) if isinstance(part, str))
+        name = rt.get("name")
+        return (str(name) if name is not None else None, txt)
+    return None
+
+
+def _fast_lit_set(leaf: Mapping[str, Any], dn: str) -> list[Any] | None:
+    m = next((x for x in leaf["members"] if x["name"] == dn), None)
+    ty = m.get("type") if m else None
+    if ty is None:
+        return None
+    if ty["t"] == "lit":
+        return [ty["v"]]
+    if ty["t"] == "union" and all(a["t"] == "lit" for a in ty["arms"]):
+        return [a["v"] for a in ty["arms"]]
+    return None
+
+
+def _build_py_single_disc(
+    field: str, leaves: list[tuple[dict[str, Any], dict[str, list[Any]]]]
+) -> tuple[str, str, dict[Any, dict[str, Any]]] | None:
+    kind: str | None = None
+    for _, disc_sets in leaves:
+        vals = disc_sets.get(field)
+        if not vals:
+            return None
+        for v in vals:
+            if is_str(v):
+                vtype = "str"
+            elif is_bool(v):
+                vtype = "bool"
+            elif is_int(v):
+                vtype = "int"
+            else:
+                return None
+            if kind is None:
+                kind = vtype
+            elif kind != vtype:
+                return None
+    if kind is None:
+        return None
+    mapping: dict[Any, dict[str, Any]] = {}
+    for leaf_plan, disc_sets in leaves:
+        for v in disc_sets[field]:
+            if v in mapping:
+                return None
+            mapping[v] = leaf_plan
+    return (field, kind, mapping)
+
+
+def _compile_fast_plan(
+    rt: Mapping[str, Any],
+    schema: SchemaType[Any] | None,
+    schemas_by_name: Mapping[str, SchemaType[Any]],
+    cache: dict[tuple[int, int], dict[str, Any]],
+) -> dict[str, Any]:
+    resolved = _resolve_schema_target(schema, schemas_by_name)
+    key = (id(rt), id(resolved) if resolved is not None else 0)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    tail = _extract_fast_tail(rt)
     t = rt["t"]
     if t == "prim":
-        n = rt["name"]
+        wants_bigint = bool(resolved is not None and resolved.meta.get("bigint"))
+        plan: dict[str, Any] = {
+            "t": "prim",
+            "name": rt["name"],
+            "wants_bigint": wants_bigint,
+            "fail_msg": f"expected {rt['name']}",
+            "tail": tail,
+        }
+        cache[key] = plan
+        return plan
+    if t == "lit":
+        v = rt["v"]
+        lit_kind = (
+            "null"
+            if v is None
+            else (
+                "bool"
+                if is_bool(v)
+                else ("int" if is_int(v) else ("float" if is_float(v) else "str"))
+            )
+        )
+        plan = {
+            "t": "lit",
+            "v": v,
+            "lit_kind": lit_kind,
+            "fail_msg": f"expected {_fast_lit_str(v)}",
+            "tail": tail,
+        }
+        cache[key] = plan
+        return plan
+    if t == "range":
+        wants_bigint = bool(resolved is not None and resolved.meta.get("bigint"))
+        excl = bool(rt["excl"])
+        lo = rt["lo"]
+        hi = rt["hi"]
+        plan = {
+            "t": "range",
+            "base": rt["base"],
+            "lo": lo,
+            "hi": hi,
+            "excl": excl,
+            "wants_bigint": wants_bigint,
+            "type_msg": f"expected {rt['base']} in range",
+            "range_msg": f"out of range {_num_str(lo)}..{'<' if excl else ''}{_num_str(hi)}",
+            "tail": tail,
+        }
+        cache[key] = plan
+        return plan
+    if t == "pattern":
+        plan = {
+            "t": "pattern",
+            "re": rt["re"],
+            "fail_msg": f"does not match /{rt['src']}/",
+            "tail": tail,
+        }
+        cache[key] = plan
+        return plan
+    if t == "arr":
+        elem_schema = resolved.meta.get("elem_schema") if resolved is not None else None
+        lo = rt.get("lo")
+        hi = rt.get("hi")
+        plan = {
+            "t": "arr",
+            "lo": lo,
+            "hi": hi,
+            "tail": tail,
+        }
+        cache[key] = plan
+        plan["elem"] = _compile_fast_plan(rt["elem"], elem_schema, schemas_by_name, cache)
+        return plan
+    if t == "map":
+        key_schema = resolved.meta.get("key_schema") if resolved is not None else None
+        val_schema = resolved.meta.get("val_schema") if resolved is not None else None
+        plan = {"t": "map", "tail": tail}
+        cache[key] = plan
+        plan["key"] = _compile_fast_plan(rt["key"], key_schema, schemas_by_name, cache)
+        plan["val"] = _compile_fast_plan(rt["val"], val_schema, schemas_by_name, cache)
+        return plan
+    if t == "rec":
+        rec_name = rt.get("name")
+        plan = {
+            "t": "rec",
+            "open": bool(rt.get("open")),
+            "closed_suffix": f" {rec_name}" if rec_name else "",
+            "tail": tail,
+        }
+        cache[key] = plan
+        prop_schemas = (resolved.meta.get("prop_schemas") or {}) if resolved is not None else {}
+        declared_names: set[str] = set()
+        members: list[tuple[str, bool, tuple[dict[str, Any], ...]]] = []
+        for mem in rt["members"]:
+            mname = str(mem["name"])
+            declared_names.add(mname)
+            ms = prop_schemas.get(mname)
+            mtypes = mem.get("conj") or ([mem["type"]] if mem.get("type") else ())
+            compiled_sub = tuple(
+                _compile_fast_plan(mty, ms, schemas_by_name, cache) for mty in mtypes
+            )
+            members.append((mname, mem["kind"] != "opt", compiled_sub))
+        plan["declared"] = frozenset(declared_names)
+        plan["members"] = tuple(members)
+        return plan
+    if t == "union":
+        plan = {"t": "union", "tail": tail}
+        cache[key] = plan
+        arm_schemas = (resolved.meta.get("arms") or ()) if resolved is not None else ()
+        rt_arms = rt["arms"]
+        compiled_arms: list[dict[str, Any]] = []
+        for idx, arm in enumerate(rt_arms):
+            arm_s = arm_schemas[idx] if idx < len(arm_schemas) else resolved
+            compiled_arms.append(_compile_fast_plan(arm, arm_s, schemas_by_name, cache))
+        plan["arms"] = tuple(compiled_arms)
+
+        leaf_rts = _fast_leaf_recs(rt)
+        leaves: list[tuple[dict[str, Any], dict[str, list[Any]]]] = []
+        top_disc_names: tuple[str, ...] = ()
+        single_disc: tuple[str, str, dict[Any, dict[str, Any]]] | None = None
+        if leaf_rts:
+            arm_obj_schemas: dict[str, SchemaType[Any]] = {}
+            _collect_union_obj_schemas(resolved, schemas_by_name, arm_obj_schemas)
+            top_disc_names = tuple(
+                str(m["name"])
+                for m in leaf_rts[0]["members"]
+                if all(_fast_lit_set(leaf, str(m["name"])) is not None for leaf in leaf_rts)
+            )
+            for leaf in leaf_rts:
+                lname = leaf.get("name")
+                ls = arm_obj_schemas.get(str(lname)) if lname else None
+                leaf_plan = _compile_fast_plan(leaf, ls, schemas_by_name, cache)
+                disc_sets: dict[str, list[Any]] = {}
+                for m in leaf["members"]:
+                    dn = str(m["name"])
+                    vals = _fast_lit_set(leaf, dn)
+                    if vals is not None:
+                        disc_sets[dn] = vals
+                leaves.append((leaf_plan, disc_sets))
+            if len(top_disc_names) == 1:
+                single_disc = _build_py_single_disc(top_disc_names[0], leaves)
+        plan["leaves"] = tuple(leaves)
+        plan["top_disc_names"] = top_disc_names
+        plan["single_disc"] = single_disc
+        return plan
+    if t == "isectN":
+        plan = {"t": "isectN", "tail": tail}
+        cache[key] = plan
+        plan["arms"] = tuple(
+            _compile_fast_plan(arm, resolved, schemas_by_name, cache) for arm in rt["arms"]
+        )
+        return plan
+    if t == "any":
+        plan = {"t": "any", "tail": tail}
+        cache[key] = plan
+        return plan
+    raise RuntimeError(f"fast validator: unhandled RT kind {t!r}")
+
+
+def _fast_kind_matches_plan(raw: Any, plan: Mapping[str, Any], *, from_json: bool) -> bool:
+    t = plan["t"]
+    if t == "prim":
+        n = plan["name"]
         if n == "int":
             return is_int(raw)
         if n == "uint":
@@ -3422,9 +3693,9 @@ def _fast_kind_matches(raw: Any, rt: Mapping[str, Any], *, from_json: bool) -> b
             return raw is None
         return False
     if t == "lit":
-        return _value_eq(raw, rt["v"])
+        return _value_eq(raw, plan["v"])
     if t == "range":
-        if rt["base"] == "int":
+        if plan["base"] == "int":
             return is_int(raw)
         return (is_float(raw) and math.isfinite(raw)) or (
             from_json and is_int(raw) and _exact_float(raw)
@@ -3447,237 +3718,388 @@ def _fast_kind_matches(raw: Any, rt: Mapping[str, Any], *, from_json: bool) -> b
     return True
 
 
-def _fast_lit_str(v: Any) -> str:
-    if v is None:
-        return "null"
-    if is_bool(v):
-        return "true" if v else "false"
-    if is_str(v):
-        escaped = (
-            str(v)
-            .replace("\\", "\\\\")
-            .replace('"', '\\"')
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-            .replace("\t", "\\t")
+def _route_py_union(
+    raw: Mapping[str, Any],
+    plan: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    single_disc = plan["single_disc"]
+    if single_disc is not None:
+        field, kind, disc_map = single_disc
+        lv = raw.get(field, _FAST_MISSING)
+        if lv is _FAST_MISSING or lv is UNSET:
+            return None
+        if kind == "str" and is_str(lv):
+            return disc_map.get(lv)
+        if kind == "bool" and is_bool(lv):
+            return disc_map.get(lv)
+        if kind == "int" and is_int(lv):
+            return disc_map.get(lv)
+        return None
+    cands = list(plan["leaves"])
+    names: tuple[str, ...] = plan["top_disc_names"]
+    while len(cands) > 1:
+        if not names:
+            first_disc = cands[0][1]
+            names = tuple(dn for dn in first_disc if all(dn in leaf_disc for _, leaf_disc in cands))
+        narrowed = False
+        for dn in names:
+            lv = raw.get(dn, _FAST_MISSING)
+            if lv is _FAST_MISSING or lv is UNSET:
+                continue
+            kept = [
+                pair
+                for pair in cands
+                if any(_value_eq(lv, target_v) for target_v in pair[1].get(dn, ()))
+            ]
+            if kept and len(kept) < len(cands):
+                cands = kept
+                narrowed = True
+                names = ()
+                break
+        if not narrowed:
+            break
+    if len(cands) == 1:
+        return cands[0][0]
+    return None
+
+
+def _fast_check(
+    raw: Any,
+    plan: Mapping[str, Any],
+    *,
+    from_json: bool,
+    int_limit: int | None,
+) -> bool:
+    t = plan["t"]
+    if t == "rec":
+        if not isinstance(raw, Mapping):
+            return False
+        present_declared = 0
+        for mname, req, mplans in plan["members"]:
+            val = raw.get(mname, _FAST_MISSING)
+            if val is _FAST_MISSING or val is UNSET:
+                if req:
+                    return False
+                continue
+            present_declared += 1
+            for mp in mplans:
+                if not _fast_check(val, mp, from_json=from_json, int_limit=int_limit):
+                    return False
+        if plan["open"] or len(raw) == present_declared:
+            return True
+        declared: frozenset[str] = plan["declared"]
+        for ek, ev in raw.items():
+            if ev is UNSET or (is_str(ek) and ek in declared):
+                continue
+            return False
+        return True
+
+    if t == "prim":
+        n = plan["name"]
+        if n == "string":
+            return is_str(raw)
+        if n == "int":
+            return is_int(raw) and (
+                int_limit is None or plan["wants_bigint"] or abs(raw) <= int_limit
+            )
+        if n == "uint":
+            return (
+                is_int(raw)
+                and raw >= 0
+                and (int_limit is None or plan["wants_bigint"] or raw <= int_limit)
+            )
+        if n == "float":
+            return (is_float(raw) and math.isfinite(raw)) or (
+                from_json and is_int(raw) and _exact_float(raw)
+            )
+        if n == "bool":
+            return is_bool(raw)
+        if n == "null":
+            return raw is None
+        return False
+
+    if t == "lit":
+        return _value_eq(raw, plan["v"])
+
+    if t == "range":
+        if plan["base"] == "int":
+            if not is_int(raw):
+                return False
+            hi_ok = raw < plan["hi"] if plan["excl"] else raw <= plan["hi"]
+            return (
+                raw >= plan["lo"]
+                and hi_ok
+                and (int_limit is None or plan["wants_bigint"] or abs(raw) <= int_limit)
+            )
+        if is_float(raw) and math.isfinite(raw):
+            cand = raw
+        elif from_json and is_int(raw) and _exact_float(raw):
+            cand = float(raw)
+        else:
+            return False
+        hi_ok = cand < plan["hi"] if plan["excl"] else cand <= plan["hi"]
+        return bool(cand >= plan["lo"] and hi_ok)
+
+    if t == "pattern":
+        return is_str(raw) and plan["re"].fullmatch(raw) is not None
+
+    if t == "arr":
+        if not isinstance(raw, list):
+            return False
+        lo, hi = plan["lo"], plan["hi"]
+        if (lo is not None and len(raw) < lo) or (hi is not None and len(raw) > hi):
+            return False
+        elem_plan = plan["elem"]
+        for item in raw:
+            if not _fast_check(item, elem_plan, from_json=from_json, int_limit=int_limit):
+                return False
+        return True
+
+    if t == "map":
+        if not isinstance(raw, Mapping):
+            return False
+        key_plan = plan["key"]
+        val_plan = plan["val"]
+        for mk, mv in raw.items():
+            if not is_str(mk):
+                return False
+            if not _fast_check(mk, key_plan, from_json=from_json, int_limit=int_limit):
+                return False
+            if not _fast_check(mv, val_plan, from_json=from_json, int_limit=int_limit):
+                return False
+        return True
+
+    if t == "union":
+        if isinstance(raw, Mapping) and plan["leaves"]:
+            hit = _route_py_union(raw, plan)
+            if hit is None:
+                return False
+            return _fast_check(raw, hit, from_json=from_json, int_limit=int_limit)
+        for arm in plan["arms"]:
+            if _fast_kind_matches_plan(raw, arm, from_json=from_json):
+                return _fast_check(raw, arm, from_json=from_json, int_limit=int_limit)
+        return False
+
+    if t == "isectN":
+        return all(
+            _fast_check(raw, arm, from_json=from_json, int_limit=int_limit) for arm in plan["arms"]
         )
-        return f'"{escaped}"'
-    return str(v)
+
+    if t == "any":
+        return (
+            raw is None
+            or is_bool(raw)
+            or is_int(raw)
+            or (is_float(raw) and math.isfinite(raw))
+            or is_str(raw)
+            or isinstance(raw, (list, Mapping))
+        )
+    return False
+
+
+def _fast_fail(
+    plan: Mapping[str, Any],
+    path: list[Any],
+    diags: list[dict[str, Any]],
+    msg: str,
+    code: str = "E4001",
+) -> Any:
+    tail = plan["tail"]
+    segs = list(path)
+    if tail is not None:
+        name, txt = tail
+        diags.append(
+            {
+                "severity": "error",
+                "id": name,
+                "message": txt,
+                "segs": segs,
+                "code": "E4001",
+            }
+        )
+    else:
+        diags.append({"severity": "error", "message": msg, "segs": segs, "code": code})
+    return _FAST_TAINT
 
 
 def _fast_bind(
     raw: Any,
-    rt: Mapping[str, Any],
+    plan: Mapping[str, Any],
     path: list[Any],
     diags: list[dict[str, Any]],
     *,
     from_json: bool,
 ) -> Any:
-    def fail(msg: str, code: str = "E4001") -> NoReturn:
-        tail = rt.get("tail")
-        p = path_str(path)
-        if isinstance(tail, Mapping) and tail.get("t") == "inline":
-            txt = "".join(part for part in tail.get("template", ()) if isinstance(part, str))
-            diags.append(
-                {
-                    "severity": "error",
-                    "id": rt.get("name"),
-                    "message": txt,
-                    "path": p,
-                    "code": "E4001",
-                }
-            )
-        else:
-            diags.append({"severity": "error", "message": msg, "path": p, "code": code})
-        raise _FastTaint()
-
-    t = rt["t"]
+    t = plan["t"]
     if t == "prim":
-        n = rt["name"]
+        n = plan["name"]
         if n == "int" and is_int(raw):
             return raw
         if n == "uint" and is_int(raw) and raw >= 0:
             return raw
         if n == "float":
             if is_float(raw) and math.isfinite(raw):
-                return raw
+                return 0.0 if raw == 0.0 else raw
             if from_json and is_int(raw) and _exact_float(raw):
-                return float(raw)
+                res_f = float(raw)
+                return 0.0 if res_f == 0.0 else res_f
         if n == "bool" and is_bool(raw):
             return raw
         if n == "string" and is_str(raw):
             return raw
         if n == "null" and raw is None:
             return raw
-        fail(f"expected {n}")
+        return _fast_fail(plan, path, diags, plan["fail_msg"])
 
     if t == "lit":
-        if _value_eq(raw, rt["v"]):
+        if _value_eq(raw, plan["v"]):
+            if is_float(raw) and raw == 0.0:
+                return 0.0
             return raw
-        fail(f"expected {_fast_lit_str(rt['v'])}")
+        return _fast_fail(plan, path, diags, plan["fail_msg"])
 
     if t == "range":
         cand = raw
-        if rt["base"] == "float" and from_json and is_int(raw) and _exact_float(raw):
+        if plan["base"] == "float" and from_json and is_int(raw) and _exact_float(raw):
             cand = float(raw)
-        ok = is_int(cand) if rt["base"] == "int" else (is_float(cand) and math.isfinite(cand))
+        ok = is_int(cand) if plan["base"] == "int" else (is_float(cand) and math.isfinite(cand))
         if not ok:
-            fail(f"expected {rt['base']} in range")
-        hi_ok = cand < rt["hi"] if rt["excl"] else cand <= rt["hi"]
-        if cand >= rt["lo"] and hi_ok:
+            return _fast_fail(plan, path, diags, plan["type_msg"])
+        hi_ok = cand < plan["hi"] if plan["excl"] else cand <= plan["hi"]
+        if cand >= plan["lo"] and hi_ok:
+            if plan["base"] == "float" and cand == 0.0:
+                return 0.0
             return cand
-        fail(f"out of range {_num_str(rt['lo'])}..{'<' if rt['excl'] else ''}{_num_str(rt['hi'])}")
+        return _fast_fail(plan, path, diags, plan["range_msg"])
 
     if t == "pattern":
-        if is_str(raw) and rt["re"].fullmatch(raw) is not None:
+        if is_str(raw) and plan["re"].fullmatch(raw) is not None:
             return raw
-        fail(f"does not match /{rt['src']}/")
+        return _fast_fail(plan, path, diags, plan["fail_msg"])
 
     if t == "arr":
         if not isinstance(raw, list):
-            fail("expected array")
-        lo, hi = rt.get("lo"), rt.get("hi")
+            return _fast_fail(plan, path, diags, "expected array")
+        lo, hi = plan["lo"], plan["hi"]
         if (lo is not None and len(raw) < lo) or (hi is not None and len(raw) > hi):
-            fail(f"array size {len(raw)} outside {lo}..{hi}")
+            return _fast_fail(plan, path, diags, f"array size {len(raw)} outside {lo}..{hi}")
         out_arr: list[Any] = []
+        elem_plan = plan["elem"]
+        depth = len(path)
+        path.append(0)
         for idx, item in enumerate(raw):
-            try:
-                out_arr.append(
-                    _fast_bind(item, rt["elem"], [*path, idx], diags, from_json=from_json)
-                )
-            except _FastTaint:
-                out_arr.append(_CORE_ABSENT)
+            path[depth] = idx
+            bound_item = _fast_bind(item, elem_plan, path, diags, from_json=from_json)
+            out_arr.append(_CORE_ABSENT if bound_item is _FAST_TAINT else bound_item)
+        path.pop()
         return out_arr
 
     if t == "map":
         if not isinstance(raw, Mapping):
-            fail("expected map")
+            return _fast_fail(plan, path, diags, "expected map")
         out_map: dict[str, Any] = {}
+        key_plan = plan["key"]
+        val_plan = plan["val"]
         for mk, mv in raw.items():
             if not is_str(mk):
                 diags.append(
                     {
                         "severity": "error",
                         "message": "expected string map key",
-                        "path": path_str(path),
+                        "segs": list(path),
                         "code": "E4001",
                     }
                 )
                 continue
-            try:
-                _fast_bind(mk, rt["key"], path, diags, from_json=from_json)
-            except _FastTaint:
+            if _fast_bind(mk, key_plan, path, diags, from_json=from_json) is _FAST_TAINT:
                 continue
-            with contextlib.suppress(_FastTaint):
-                out_map[mk] = _fast_bind(
-                    mv, rt["val"], [*path, Key(mk)], diags, from_json=from_json
-                )
+            path.append(Key(mk))
+            bound_mv = _fast_bind(mv, val_plan, path, diags, from_json=from_json)
+            path.pop()
+            if bound_mv is not _FAST_TAINT:
+                out_map[mk] = bound_mv
         return out_map
 
     if t == "union":
-        leaves = _fast_leaf_recs(rt)
-        if isinstance(raw, Mapping) and leaves:
-
-            def set_of(leaf: Mapping[str, Any], dn: str) -> list[Any] | None:
-                m = next((x for x in leaf["members"] if x["name"] == dn), None)
-                ty = m.get("type") if m else None
-                if ty is None:
-                    return None
-                if ty["t"] == "lit":
-                    return [ty["v"]]
-                if ty["t"] == "union" and all(a["t"] == "lit" for a in ty["arms"]):
-                    return [a["v"] for a in ty["arms"]]
-                return None
-
-            cands = list(leaves)
-            while len(cands) > 1:
-                names = [
-                    m["name"]
-                    for m in cands[0]["members"]
-                    if all(set_of(leaf, m["name"]) is not None for leaf in cands)
-                ]
-                narrowed = False
-                for dn in names:
-                    if dn not in raw or raw[dn] is UNSET:
-                        continue
-                    lv = raw[dn]
-                    kept = [
-                        leaf
-                        for leaf in cands
-                        if any(_value_eq(lv, target_v) for target_v in (set_of(leaf, dn) or ()))
-                    ]
-                    if kept and len(kept) < len(cands):
-                        cands = kept
-                        narrowed = True
-                        break
-                if not narrowed:
-                    break
-            if len(cands) == 1:
-                return _fast_bind(raw, cands[0], path, diags, from_json=from_json)
-            fail("no union arm matches discriminant")
-        for arm in rt["arms"]:
-            if _fast_kind_matches(raw, arm, from_json=from_json):
+        if isinstance(raw, Mapping) and plan["leaves"]:
+            hit = _route_py_union(raw, plan)
+            if hit is not None:
+                return _fast_bind(raw, hit, path, diags, from_json=from_json)
+            return _fast_fail(plan, path, diags, "no union arm matches discriminant")
+        for arm in plan["arms"]:
+            if _fast_kind_matches_plan(raw, arm, from_json=from_json):
                 return _fast_bind(raw, arm, path, diags, from_json=from_json)
-        fail("no union arm matches")
+        return _fast_fail(plan, path, diags, "no union arm matches")
 
     if t == "isectN":
         cur = raw
-        for arm in rt["arms"]:
+        for arm in plan["arms"]:
             cur = _fast_bind(cur, arm, path, diags, from_json=from_json)
+            if cur is _FAST_TAINT:
+                return _FAST_TAINT
         return cur
 
     if t == "rec":
         if not isinstance(raw, Mapping):
-            fail("expected record")
+            return _fast_fail(plan, path, diags, "expected record")
         out_rec: dict[str, Any] = {}
-        declared_names = set()
-        for mem in rt["members"]:
-            mname = mem["name"]
-            declared_names.add(mname)
-            has = mname in raw and raw[mname] is not UNSET
-            if has:
-                mtypes = mem.get("conj") or ([mem["type"]] if mem.get("type") else ())
-                val = raw[mname]
-                try:
-                    for mty in mtypes:
-                        val = _fast_bind(val, mty, [*path, mname], diags, from_json=from_json)
-                    out_rec[mname] = val
-                except _FastTaint:
-                    pass
-            elif mem["kind"] == "req":
+        present_count = 0
+        depth = len(path)
+        path.append("")
+        for mname, req, mplans in plan["members"]:
+            val = raw.get(mname, _FAST_MISSING)
+            if val is not _FAST_MISSING and val is not UNSET:
+                present_count += 1
+                path[depth] = mname
+                ok = True
+                cur_val = val
+                for mp in mplans:
+                    cur_val = _fast_bind(cur_val, mp, path, diags, from_json=from_json)
+                    if cur_val is _FAST_TAINT:
+                        ok = False
+                        break
+                if ok:
+                    out_rec[mname] = cur_val
+            elif req:
+                path[depth] = mname
                 diags.append(
                     {
                         "severity": "error",
                         "message": f"required member {mname} missing",
-                        "path": path_str([*path, mname]),
+                        "segs": list(path),
                         "code": "E4002",
                     }
                 )
-        for ek, ev in raw.items():
-            if ev is UNSET or (is_str(ek) and ek in declared_names):
-                continue
-            if not is_str(ek):
-                diags.append(
-                    {
-                        "severity": "error",
-                        "message": "expected string member key",
-                        "path": path_str(path),
-                        "code": "E4001",
-                    }
-                )
-                continue
-            if rt.get("open"):
-                out_rec[ek] = ev
-            else:
-                nm = f" {rt['name']}" if rt.get("name") else ""
-                diags.append(
-                    {
-                        "severity": "error",
-                        "message": f"undeclared member {ek} on closed record{nm}",
-                        "path": path_str([*path, ek]),
-                        "code": "E4003",
-                    }
-                )
+        if plan["open"] or len(raw) != present_count:
+            declared: frozenset[str] = plan["declared"]
+            open_rec = plan["open"]
+            for ek, ev in raw.items():
+                if ev is UNSET or (is_str(ek) and ek in declared):
+                    continue
+                if not is_str(ek):
+                    diags.append(
+                        {
+                            "severity": "error",
+                            "message": "expected string member key",
+                            "segs": path[:depth],
+                            "code": "E4001",
+                        }
+                    )
+                    continue
+                if open_rec:
+                    out_rec[ek] = ev
+                else:
+                    path[depth] = ek
+                    suffix = plan["closed_suffix"]
+                    diags.append(
+                        {
+                            "severity": "error",
+                            "message": f"undeclared member {ek} on closed record{suffix}",
+                            "segs": list(path),
+                            "code": "E4003",
+                        }
+                    )
+        path.pop()
         return out_rec
 
     if t == "any":
@@ -3690,8 +4112,2214 @@ def _fast_bind(
             or isinstance(raw, (list, Mapping))
         ):
             return raw
-        fail("expected valid value")
+        return _fast_fail(plan, path, diags, "expected valid value")
     raise RuntimeError(f"fast validator: unhandled RT kind {t!r}")
+
+
+def _diag_sort_cmp(a: dict[str, Any], b: dict[str, Any]) -> int:
+    c = cmp_path(a["segs"], b["segs"])
+    if c != 0:
+        return c
+    ai = a.get("id") or ""
+    bi = b.get("id") or ""
+    if ai < bi:
+        return -1
+    if ai > bi:
+        return 1
+    return 0
+
+
+def _fast_diags_to_issues(diags: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not diags:
+        return []
+    ordered = diags if len(diags) == 1 else sorted(diags, key=functools.cmp_to_key(_diag_sort_cmp))
+    out: list[dict[str, Any]] = []
+    for d in ordered:
+        segs = d["segs"]
+        issue: dict[str, Any] = {}
+        code = d.get("code")
+        if code is not None:
+            issue["code"] = code
+        did = d.get("id")
+        if did is not None:
+            issue["id"] = did
+        issue["severity"] = d["severity"]
+        issue["message"] = d["message"]
+        issue["path"] = [s.k if isinstance(s, Key) else s for s in segs]
+        issue["decl_path"] = "$" if not segs else path_str(["$", *segs])
+        out.append(issue)
+    return out
+
+
+def _compile_fast_jit(
+    plan: dict[str, Any],
+) -> tuple[Callable[[Any], bool], Callable[[Any], Any]] | None:
+    """Compile specialized ``(jit_check, jit_parse)`` callables.
+
+    Applies when ``from_json=False`` and ``max_int_bits=None``.
+    """
+    try:
+        ns: dict[str, Any] = {
+            "_type": type,
+            "_int": int,
+            "_bool": bool,
+            "_float": float,
+            "_str": str,
+            "_list": list,
+            "_dict": dict,
+            "_len": len,
+            "_id": id,
+            "_isinstance": isinstance,
+            "_Mapping": Mapping,
+            "_isfinite": math.isfinite,
+            "_MISSING": _FAST_MISSING,
+            "_UNSET": UNSET,
+            "_TAINT": _FAST_TAINT,
+            "_value_eq": _value_eq,
+            "_route_py_union": _route_py_union,
+        }
+        in_degree: dict[int, int] = {}
+        in_cycle: set[int] = set()
+        plan_by_id: dict[int, dict[str, Any]] = {}
+        visiting: set[int] = set()
+
+        def walk(p: dict[str, Any]) -> None:
+            pid = id(p)
+            in_degree[pid] = in_degree.get(pid, 0) + 1
+            if pid in visiting:
+                in_cycle.add(pid)
+                return
+            if pid in plan_by_id:
+                return
+            plan_by_id[pid] = p
+            visiting.add(pid)
+            pt = p["t"]
+            if pt == "arr":
+                walk(p["elem"])
+            elif pt == "map":
+                walk(p["key"])
+                walk(p["val"])
+            elif pt == "rec":
+                for _, _, mplans in p["members"]:
+                    for mp in mplans:
+                        walk(mp)
+            elif pt == "union":
+                for arm in p["arms"]:
+                    walk(arm)
+                for lp, _ in p["leaves"]:
+                    walk(lp)
+            elif pt == "isectN":
+                for arm in p["arms"]:
+                    walk(arm)
+            visiting.remove(pid)
+
+        walk(plan)
+
+        fn_ids: dict[int, int] = {}
+        order: list[dict[str, Any]] = []
+
+        def ensure_fn(p: dict[str, Any]) -> int:
+            pid = id(p)
+            idx = fn_ids.get(pid)
+            if idx is None:
+                idx = len(order)
+                fn_ids[pid] = idx
+                order.append(p)
+            return idx
+
+        ensure_fn(plan)
+        for pid in in_cycle:
+            ensure_fn(plan_by_id[pid])
+        for pid, p in plan_by_id.items():
+            if p["t"] in ("rec", "union", "isectN") or in_degree.get(pid, 0) > 1:
+                ensure_fn(p)
+
+        # Propagate whether a plan may alter float -0.0 or copy/normalize structure
+        needs_copy_cache: dict[int, bool] = {}
+        copy_visiting: set[int] = set()
+
+        def arr_elem_transforms(p: dict[str, Any]) -> bool:
+            pid = id(p)
+            cached = needs_copy_cache.get(pid)
+            if cached is not None:
+                return cached
+            if pid in copy_visiting:
+                return True
+            pt = p["t"]
+            if pt == "prim":
+                res = p["name"] == "float"
+            elif pt == "lit":
+                res = type(p["v"]) is float or type(p["v"]) not in (
+                    type(None),
+                    bool,
+                    int,
+                    str,
+                )
+            elif pt == "range":
+                res = p["base"] == "float"
+            elif pt == "pattern" or pt == "any":
+                res = False
+            else:
+                copy_visiting.add(pid)
+                res = any(arr_elem_transforms(arm) for arm in p["arms"]) if pt == "isectN" else True
+                copy_visiting.remove(pid)
+            needs_copy_cache[pid] = res
+            return res
+
+        const_idx = 0
+
+        def next_const(prefix: str, val: Any) -> str:
+            nonlocal const_idx
+            cname = f"{prefix}{const_idx}"
+            const_idx += 1
+            ns[cname] = val
+            return cname
+
+        lit_cache: dict[int, tuple[str, Any]] = {}
+
+        def lit_check_expr(v_expr: str, pv: Any) -> str:
+            if pv is None:
+                return f"({v_expr} is None)"
+            ptv = type(pv)
+            if ptv is bool:
+                return f"({v_expr} is True)" if pv else f"({v_expr} is False)"
+            if ptv is int:
+                return f"(_type({v_expr}) is _int and {v_expr} == {pv!r})"
+            if ptv is float and math.isfinite(pv):
+                return f"(_type({v_expr}) is _float and {v_expr} == {pv!r})"
+            if ptv is str:
+                return f"(_type({v_expr}) is _str and {v_expr} == {pv!r})"
+            cached = lit_cache.get(id(pv))
+            if cached is None:
+                cname = next_const("_lit_", pv)
+                lit_cache[id(pv)] = (cname, pv)
+            else:
+                cname = cached[0]
+            return f"_value_eq({v_expr}, {cname})"
+
+        def kind_match_expr(v_expr: str, p: dict[str, Any]) -> str:
+            pt = p["t"]
+            if pt == "prim":
+                n = p["name"]
+                if n == "string":
+                    return f"(_type({v_expr}) is _str)"
+                if n == "int":
+                    return f"(_type({v_expr}) is _int)"
+                if n == "uint":
+                    return f"(_type({v_expr}) is _int and {v_expr} >= 0)"
+                if n == "float":
+                    return f"(_type({v_expr}) is _float and _isfinite({v_expr}))"
+                if n == "bool":
+                    return f"(_type({v_expr}) is _bool)"
+                if n == "null":
+                    return f"({v_expr} is None)"
+                return "False"
+            if pt == "lit":
+                return lit_check_expr(v_expr, p["v"])
+            if pt == "range":
+                if p["base"] == "int":
+                    return f"(_type({v_expr}) is _int)"
+                return f"(_type({v_expr}) is _float and _isfinite({v_expr}))"
+            if pt == "pattern":
+                return f"(_type({v_expr}) is _str)"
+            if pt == "arr":
+                return f"(_type({v_expr}) is _list or _isinstance({v_expr}, _list))"
+            if pt in ("rec", "map"):
+                return f"(_type({v_expr}) is _dict or _isinstance({v_expr}, _Mapping))"
+            if pt == "any":
+                return (
+                    f"({v_expr} is None or _type({v_expr}) is _str or _type({v_expr}) is _int "
+                    f"or _type({v_expr}) is _bool "
+                    f"or (_type({v_expr}) is _float and _isfinite({v_expr})) "
+                    f"or _type({v_expr}) is _dict or _type({v_expr}) is _list "
+                    f"or _isinstance({v_expr}, (_list, _Mapping)))"
+                )
+            return "True"
+
+        pat_cache: dict[int, str] = {}
+
+        def pat_name(p: dict[str, Any]) -> str:
+            pid = id(p)
+            name = pat_cache.get(pid)
+            if name is None:
+                name = next_const("_fm_", p["re"].fullmatch)
+                pat_cache[pid] = name
+            return name
+
+        decl_cache: dict[int, str] = {}
+
+        def decl_name(p: dict[str, Any]) -> str:
+            pid = id(p)
+            name = decl_cache.get(pid)
+            if name is None:
+                name = next_const("_decl_", p["declared"])
+                decl_cache[pid] = name
+            return name
+
+        var_counter = 0
+
+        def next_var(prefix: str) -> str:
+            nonlocal var_counter
+            var_counter += 1
+            return f"{prefix}_{var_counter}"
+
+        def emit_check_fail_stmt(
+            v_expr: str,
+            p: dict[str, Any],
+            lines: list[str],
+            indent: str,
+            ret_expr: str,
+        ) -> None:
+            pid = id(p)
+            pt = p["t"]
+            if pid in fn_ids and pt in ("rec", "union", "isectN"):
+                lines.append(f"{indent}if not _c{fn_ids[pid]}({v_expr}): return {ret_expr}")
+                return
+            if pt == "prim":
+                lines.append(f"{indent}if not {kind_match_expr(v_expr, p)}: return {ret_expr}")
+                return
+            if pt == "lit":
+                lines.append(f"{indent}if not {lit_check_expr(v_expr, p['v'])}: return {ret_expr}")
+                return
+            if pt == "range":
+                lo, hi, excl = p["lo"], p["hi"], p["excl"]
+                op_hi = "<" if excl else "<="
+                lo_s = (
+                    repr(lo) if (type(lo) is int or math.isfinite(lo)) else next_const("_rng_", lo)
+                )
+                hi_s = (
+                    repr(hi) if (type(hi) is int or math.isfinite(hi)) else next_const("_rng_", hi)
+                )
+                if p["base"] == "int":
+                    cond = (
+                        f"(_type({v_expr}) is _int and {v_expr} >= {lo_s} "
+                        f"and {v_expr} {op_hi} {hi_s})"
+                    )
+                else:
+                    cond = (
+                        f"(_type({v_expr}) is _float and _isfinite({v_expr}) "
+                        f"and {v_expr} >= {lo_s} and {v_expr} {op_hi} {hi_s})"
+                    )
+                lines.append(f"{indent}if not {cond}: return {ret_expr}")
+                return
+            if pt == "pattern":
+                fnm = pat_name(p)
+                lines.append(
+                    f"{indent}if not (_type({v_expr}) is _str and {fnm}({v_expr}) is not None): "
+                    f"return {ret_expr}"
+                )
+                return
+            if pt == "any":
+                lines.append(f"{indent}if not {kind_match_expr(v_expr, p)}: return {ret_expr}")
+                return
+            if pt == "arr" and pid not in fn_ids:
+                lines.append(
+                    f"{indent}if not (_type({v_expr}) is _list or _isinstance({v_expr}, _list)): "
+                    f"return {ret_expr}"
+                )
+                lo, hi = p["lo"], p["hi"]
+                if lo is not None and hi is not None:
+                    lines.append(
+                        f"{indent}if _len({v_expr}) < {lo} or _len({v_expr}) > {hi}: "
+                        f"return {ret_expr}"
+                    )
+                elif lo is not None:
+                    lines.append(f"{indent}if _len({v_expr}) < {lo}: return {ret_expr}")
+                elif hi is not None:
+                    lines.append(f"{indent}if _len({v_expr}) > {hi}: return {ret_expr}")
+                item_v = next_var("_it")
+                lines.append(f"{indent}for {item_v} in {v_expr}:")
+                emit_check_fail_stmt(item_v, p["elem"], lines, indent + "    ", ret_expr)
+                return
+            lines.append(f"{indent}if not _c{ensure_fn(p)}({v_expr}): return {ret_expr}")
+
+        def emit_parse_expr_or_stmts(
+            v_expr: str,
+            target_var: str,
+            p: dict[str, Any],
+            lines: list[str],
+            indent: str,
+        ) -> None:
+            pid = id(p)
+            pt = p["t"]
+            if pid in fn_ids and pt in ("rec", "union", "isectN"):
+                lines.append(f"{indent}{target_var} = _p{fn_ids[pid]}({v_expr})")
+                lines.append(f"{indent}if {target_var} is _TAINT: return _TAINT")
+                return
+            if pt == "prim":
+                n = p["name"]
+                if n == "float":
+                    lines.append(
+                        f"{indent}if not (_type({v_expr}) is _float and _isfinite({v_expr})): "
+                        "return _TAINT"
+                    )
+                    lines.append(f"{indent}{target_var} = 0.0 if {v_expr} == 0.0 else {v_expr}")
+                else:
+                    lines.append(f"{indent}if not {kind_match_expr(v_expr, p)}: return _TAINT")
+                    lines.append(f"{indent}{target_var} = {v_expr}")
+                return
+            if pt == "lit":
+                lines.append(f"{indent}if not {lit_check_expr(v_expr, p['v'])}: return _TAINT")
+                if type(p["v"]) is float:
+                    lines.append(f"{indent}{target_var} = 0.0 if {v_expr} == 0.0 else {v_expr}")
+                else:
+                    lines.append(f"{indent}{target_var} = {v_expr}")
+                return
+            if pt == "range":
+                lo, hi, excl = p["lo"], p["hi"], p["excl"]
+                op_hi = "<" if excl else "<="
+                lo_s = (
+                    repr(lo) if (type(lo) is int or math.isfinite(lo)) else next_const("_rng_", lo)
+                )
+                hi_s = (
+                    repr(hi) if (type(hi) is int or math.isfinite(hi)) else next_const("_rng_", hi)
+                )
+                if p["base"] == "int":
+                    lines.append(
+                        f"{indent}if not (_type({v_expr}) is _int and {v_expr} >= {lo_s} "
+                        f"and {v_expr} {op_hi} {hi_s}): return _TAINT"
+                    )
+                    lines.append(f"{indent}{target_var} = {v_expr}")
+                else:
+                    lines.append(
+                        f"{indent}if not (_type({v_expr}) is _float and _isfinite({v_expr}) "
+                        f"and {v_expr} >= {lo_s} and {v_expr} {op_hi} {hi_s}): return _TAINT"
+                    )
+                    lines.append(f"{indent}{target_var} = 0.0 if {v_expr} == 0.0 else {v_expr}")
+                return
+            if pt == "pattern":
+                fnm = pat_name(p)
+                lines.append(
+                    f"{indent}if not (_type({v_expr}) is _str and {fnm}({v_expr}) is not None): "
+                    "return _TAINT"
+                )
+                lines.append(f"{indent}{target_var} = {v_expr}")
+                return
+            if pt == "any":
+                lines.append(f"{indent}if not {kind_match_expr(v_expr, p)}: return _TAINT")
+                lines.append(f"{indent}{target_var} = {v_expr}")
+                return
+            if pt == "arr" and pid not in fn_ids:
+                lines.append(
+                    f"{indent}if not (_type({v_expr}) is _list or _isinstance({v_expr}, _list)): "
+                    "return _TAINT"
+                )
+                lo, hi = p["lo"], p["hi"]
+                if lo is not None and hi is not None:
+                    lines.append(
+                        f"{indent}if _len({v_expr}) < {lo} or _len({v_expr}) > {hi}: return _TAINT"
+                    )
+                elif lo is not None:
+                    lines.append(f"{indent}if _len({v_expr}) < {lo}: return _TAINT")
+                elif hi is not None:
+                    lines.append(f"{indent}if _len({v_expr}) > {hi}: return _TAINT")
+                elem_p = p["elem"]
+                item_v = next_var("_it")
+                if not arr_elem_transforms(elem_p):
+                    lines.append(f"{indent}for {item_v} in {v_expr}:")
+                    emit_check_fail_stmt(item_v, elem_p, lines, indent + "    ", "_TAINT")
+                    lines.append(f"{indent}{target_var} = _list({v_expr})")
+                else:
+                    out_v = next_var("_arr")
+                    ap_v = next_var("_ap")
+                    bv_v = next_var("_bi")
+                    lines.append(f"{indent}{out_v} = []")
+                    lines.append(f"{indent}{ap_v} = {out_v}.append")
+                    lines.append(f"{indent}for {item_v} in {v_expr}:")
+                    emit_parse_expr_or_stmts(item_v, bv_v, elem_p, lines, indent + "    ")
+                    lines.append(f"{indent}    {ap_v}({bv_v})")
+                    lines.append(f"{indent}{target_var} = {out_v}")
+                return
+            lines.append(f"{indent}{target_var} = _p{ensure_fn(p)}({v_expr})")
+            lines.append(f"{indent}if {target_var} is _TAINT: return _TAINT")
+
+        src_chunks: list[str] = []
+        i = 0
+        while i < len(order):
+            p = order[i]
+            idx = i
+            i += 1
+            pt = p["t"]
+
+            # Generate def _c{idx}(v)
+            clines: list[str] = [f"def _c{idx}(v):"]
+            if pt == "rec":
+                clines.append(
+                    "    if not (_type(v) is _dict or _isinstance(v, _Mapping)): return False"
+                )
+                members = p["members"]
+                is_open = p["open"]
+                all_req = all(req for _, req, _ in members)
+                if not all_req:
+                    clines.append("    _present = 0")
+                for mname, req, mplans in members:
+                    mv = next_var("_mv")
+                    clines.append(f"    {mv} = v.get({mname!r}, _MISSING)")
+                    if req:
+                        clines.append(f"    if {mv} is _MISSING or {mv} is _UNSET: return False")
+                        for mp in mplans:
+                            emit_check_fail_stmt(mv, mp, clines, "    ", "False")
+                    else:
+                        clines.append(f"    if {mv} is not _MISSING and {mv} is not _UNSET:")
+                        clines.append("        _present += 1")
+                        for mp in mplans:
+                            emit_check_fail_stmt(mv, mp, clines, "        ", "False")
+                if not is_open:
+                    dc = decl_name(p)
+                    pres_expr = repr(len(members)) if all_req else "_present"
+                    clines.append(f"    if _len(v) != {pres_expr}:")
+                    clines.append("        for _ek, _ev in v.items():")
+                    clines.append(
+                        f"            if _ev is _UNSET or (_type(_ek) is _str and _ek in {dc}): "
+                        "continue"
+                    )
+                    clines.append("            return False")
+                clines.append("    return True")
+            elif pt == "arr":
+                clines.append(
+                    "    if not (_type(v) is _list or _isinstance(v, _list)): return False"
+                )
+                lo, hi = p["lo"], p["hi"]
+                if lo is not None and hi is not None:
+                    clines.append(f"    if _len(v) < {lo} or _len(v) > {hi}: return False")
+                elif lo is not None:
+                    clines.append(f"    if _len(v) < {lo}: return False")
+                elif hi is not None:
+                    clines.append(f"    if _len(v) > {hi}: return False")
+                clines.append("    for _it in v:")
+                emit_check_fail_stmt("_it", p["elem"], clines, "        ", "False")
+                clines.append("    return True")
+            elif pt == "map":
+                clines.append(
+                    "    if not (_type(v) is _dict or _isinstance(v, _Mapping)): return False"
+                )
+                clines.append("    for _mk, _mv in v.items():")
+                clines.append("        if _type(_mk) is not _str: return False")
+                emit_check_fail_stmt("_mk", p["key"], clines, "        ", "False")
+                emit_check_fail_stmt("_mv", p["val"], clines, "        ", "False")
+                clines.append("    return True")
+            elif pt == "union":
+                has_leaves = bool(p["leaves"])
+                if has_leaves:
+                    clines.append("    if _type(v) is _dict or _isinstance(v, _Mapping):")
+                    sd = p["single_disc"]
+                    if sd is not None:
+                        field, kind, disc_map = sd
+                        tguard = {"str": "_str", "bool": "_bool", "int": "_int"}[kind]
+                        cdisc_expr_map: dict[Any, int] = {}
+                        for dv, lp in disc_map.items():
+                            cdisc_expr_map[dv] = ensure_fn(lp)
+                        # Defer binding fn refs via ns populated after exec
+                        dname = next_const("_cdisc_raw_", cdisc_expr_map)
+                        clines.append(f"        _dv = v.get({field!r})")
+                        clines.append(f"        if _type(_dv) is not {tguard}: return False")
+                        clines.append(f"        _fn = _CDISC[{dname!r}].get(_dv)")
+                        clines.append("        if _fn is None: return False")
+                        clines.append("        return _fn(v)")
+                    else:
+                        uname = next_const("_uplan_", p)
+                        lmap = {id(lp): ensure_fn(lp) for lp, _ in p["leaves"]}
+                        lname = next_const("_clmap_raw_", lmap)
+                        clines.append(f"        _hit = _route_py_union(v, {uname})")
+                        clines.append("        if _hit is None: return False")
+                        clines.append(f"        return _CLMAP[{lname!r}][_id(_hit)](v)")
+                for arm in p["arms"]:
+                    clines.append(f"    if {kind_match_expr('v', arm)}:")
+                    if arm["t"] in ("prim", "lit"):
+                        clines.append("        return True")
+                    else:
+                        clines.append(f"        return _c{ensure_fn(arm)}(v)")
+                clines.append("    return False")
+            elif pt == "isectN":
+                for arm in p["arms"]:
+                    emit_check_fail_stmt("v", arm, clines, "    ", "False")
+                clines.append("    return True")
+            else:
+                emit_check_fail_stmt("v", p, clines, "    ", "False")
+                clines.append("    return True")
+            src_chunks.append("\n".join(clines))
+
+            # Generate def _p{idx}(v)
+            plines: list[str] = [f"def _p{idx}(v):"]
+            if pt == "rec":
+                plines.append(
+                    "    if not (_type(v) is _dict or _isinstance(v, _Mapping)): return _TAINT"
+                )
+                members = p["members"]
+                is_open = p["open"]
+                all_req = all(req for _, req, _ in members)
+                if all_req:
+                    lit_pairs: list[str] = []
+                    for m_idx, (mname, _, mplans) in enumerate(members):
+                        mv = f"_mv_{m_idx}"
+                        plines.append(f"    {mv} = v.get({mname!r}, _MISSING)")
+                        plines.append(f"    if {mv} is _MISSING or {mv} is _UNSET: return _TAINT")
+                        cur = mv
+                        for sub_idx, mp in enumerate(mplans):
+                            bv = f"_b_{m_idx}_{sub_idx}"
+                            emit_parse_expr_or_stmts(cur, bv, mp, plines, "    ")
+                            cur = bv
+                        lit_pairs.append(f"{mname!r}: {cur}")
+                    dc = decl_name(p)
+                    lit_dict = "{" + ", ".join(lit_pairs) + "}"
+                    if is_open:
+                        plines.append(f"    _out = {lit_dict}")
+                        plines.append(f"    if _len(v) != {len(members)}:")
+                        plines.append("        for _ek, _ev in v.items():")
+                        plines.append("            if _ev is _UNSET: continue")
+                        plines.append("            if _type(_ek) is not _str: return _TAINT")
+                        plines.append(f"            if _ek not in {dc}: _out[_ek] = _ev")
+                        plines.append("    return _out")
+                    else:
+                        plines.append(f"    if _len(v) != {len(members)}:")
+                        plines.append("        for _ek, _ev in v.items():")
+                        plines.append(
+                            "            if _ev is _UNSET or "
+                            f"(_type(_ek) is _str and _ek in {dc}): continue"
+                        )
+                        plines.append("            return _TAINT")
+                        plines.append(f"    return {lit_dict}")
+                else:
+                    plines.append("    _out = {}")
+                    plines.append("    _present = 0")
+                    for m_idx, (mname, req, mplans) in enumerate(members):
+                        mv = f"_mv_{m_idx}"
+                        plines.append(f"    {mv} = v.get({mname!r}, _MISSING)")
+                        if req:
+                            plines.append(
+                                f"    if {mv} is _MISSING or {mv} is _UNSET: return _TAINT"
+                            )
+                            plines.append("    _present += 1")
+                            cur = mv
+                            for sub_idx, mp in enumerate(mplans):
+                                bv = f"_b_{m_idx}_{sub_idx}"
+                                emit_parse_expr_or_stmts(cur, bv, mp, plines, "    ")
+                                cur = bv
+                            plines.append(f"    _out[{mname!r}] = {cur}")
+                        else:
+                            plines.append(f"    if {mv} is not _MISSING and {mv} is not _UNSET:")
+                            plines.append("        _present += 1")
+                            cur = mv
+                            for sub_idx, mp in enumerate(mplans):
+                                bv = f"_b_{m_idx}_{sub_idx}"
+                                emit_parse_expr_or_stmts(cur, bv, mp, plines, "        ")
+                                cur = bv
+                            plines.append(f"        _out[{mname!r}] = {cur}")
+                    dc = decl_name(p)
+                    if is_open:
+                        plines.append("    for _ek, _ev in v.items():")
+                        plines.append(
+                            "        if _ev is _UNSET or "
+                            f"(_type(_ek) is _str and _ek in {dc}): continue"
+                        )
+                        plines.append("        if _type(_ek) is not _str: return _TAINT")
+                        plines.append("        _out[_ek] = _ev")
+                    else:
+                        plines.append("    if _len(v) != _present:")
+                        plines.append("        for _ek, _ev in v.items():")
+                        plines.append(
+                            "            if _ev is _UNSET or "
+                            f"(_type(_ek) is _str and _ek in {dc}): continue"
+                        )
+                        plines.append("            return _TAINT")
+                    plines.append("    return _out")
+            elif pt == "arr":
+                plines.append(
+                    "    if not (_type(v) is _list or _isinstance(v, _list)): return _TAINT"
+                )
+                lo, hi = p["lo"], p["hi"]
+                if lo is not None and hi is not None:
+                    plines.append(f"    if _len(v) < {lo} or _len(v) > {hi}: return _TAINT")
+                elif lo is not None:
+                    plines.append(f"    if _len(v) < {lo}: return _TAINT")
+                elif hi is not None:
+                    plines.append(f"    if _len(v) > {hi}: return _TAINT")
+                elem_p = p["elem"]
+                if not arr_elem_transforms(elem_p):
+                    plines.append("    for _it in v:")
+                    emit_check_fail_stmt("_it", elem_p, plines, "        ", "_TAINT")
+                    plines.append("    return _list(v)")
+                else:
+                    plines.append("    _out = []")
+                    plines.append("    _ap = _out.append")
+                    plines.append("    for _it in v:")
+                    emit_parse_expr_or_stmts("_it", "_bi", elem_p, plines, "        ")
+                    plines.append("        _ap(_bi)")
+                    plines.append("    return _out")
+            elif pt == "map":
+                plines.append(
+                    "    if not (_type(v) is _dict or _isinstance(v, _Mapping)): return _TAINT"
+                )
+                plines.append("    _out = {}")
+                plines.append("    for _mk, _mv in v.items():")
+                plines.append("        if _type(_mk) is not _str: return _TAINT")
+                emit_check_fail_stmt("_mk", p["key"], plines, "        ", "_TAINT")
+                emit_parse_expr_or_stmts("_mv", "_bm", p["val"], plines, "        ")
+                plines.append("        _out[_mk] = _bm")
+                plines.append("    return _out")
+            elif pt == "union":
+                if p["leaves"]:
+                    plines.append("    if _type(v) is _dict or _isinstance(v, _Mapping):")
+                    sd = p["single_disc"]
+                    if sd is not None:
+                        field, kind, disc_map = sd
+                        tguard = {"str": "_str", "bool": "_bool", "int": "_int"}[kind]
+                        pdisc_idx = {dv: ensure_fn(lp) for dv, lp in disc_map.items()}
+                        dname = next_const("_pdisc_raw_", pdisc_idx)
+                        plines.append(f"        _dv = v.get({field!r})")
+                        plines.append(f"        if _type(_dv) is not {tguard}: return _TAINT")
+                        plines.append(f"        _fn = _PDISC[{dname!r}].get(_dv)")
+                        plines.append("        if _fn is None: return _TAINT")
+                        plines.append("        return _fn(v)")
+                    else:
+                        uname = next_const("_uplan_", p)
+                        lmap = {id(lp): ensure_fn(lp) for lp, _ in p["leaves"]}
+                        lname = next_const("_plmap_raw_", lmap)
+                        plines.append(f"        _hit = _route_py_union(v, {uname})")
+                        plines.append("        if _hit is None: return _TAINT")
+                        plines.append(f"        return _PLMAP[{lname!r}][_id(_hit)](v)")
+                for arm in p["arms"]:
+                    plines.append(f"    if {kind_match_expr('v', arm)}:")
+                    if arm["t"] == "prim" and arm["name"] != "float":
+                        plines.append("        return v")
+                    else:
+                        emit_parse_expr_or_stmts("v", "_res", arm, plines, "        ")
+                        plines.append("        return _res")
+                plines.append("    return _TAINT")
+            elif pt == "isectN":
+                plines.append("    _cur = v")
+                for sub_idx, arm in enumerate(p["arms"]):
+                    emit_parse_expr_or_stmts("_cur", f"_cur_{sub_idx}", arm, plines, "    ")
+                    plines.append(f"    _cur = _cur_{sub_idx}")
+                plines.append("    return _cur")
+            else:
+                emit_parse_expr_or_stmts("v", "_res", p, plines, "    ")
+                plines.append("    return _res")
+            src_chunks.append("\n".join(plines))
+
+        cdisc_resolved: dict[str, dict[Any, Any]] = {}
+        pdisc_resolved: dict[str, dict[Any, Any]] = {}
+        clmap_resolved: dict[str, dict[int, Any]] = {}
+        plmap_resolved: dict[str, dict[int, Any]] = {}
+        ns["_CDISC"] = cdisc_resolved
+        ns["_PDISC"] = pdisc_resolved
+        ns["_CLMAP"] = clmap_resolved
+        ns["_PLMAP"] = plmap_resolved
+
+        code = compile("\n\n".join(src_chunks), "<decl_fast_jit>", "exec")
+        exec(code, ns)
+
+        for k, val in list(ns.items()):
+            if k.startswith("_cdisc_raw_"):
+                cdisc_resolved[k] = {dv: ns[f"_c{fn_idx}"] for dv, fn_idx in val.items()}
+            elif k.startswith("_pdisc_raw_"):
+                pdisc_resolved[k] = {dv: ns[f"_p{fn_idx}"] for dv, fn_idx in val.items()}
+            elif k.startswith("_clmap_raw_"):
+                clmap_resolved[k] = {pid: ns[f"_c{fn_idx}"] for pid, fn_idx in val.items()}
+            elif k.startswith("_plmap_raw_"):
+                plmap_resolved[k] = {pid: ns[f"_p{fn_idx}"] for pid, fn_idx in val.items()}
+
+        return ns["_c0"], ns["_p0"]
+    except Exception:
+        return None
+
+
+# ---------------- RelationalFastPlan (refs, referrers, derived, assert/when) ----------------
+
+_REL_FALLBACK = object()
+_REL_ABSENT = object()
+_REL_TAINT = object()
+_REL_FORCING = object()
+_REL_UNFORCED_DFLT = object()
+_REL_UNFORCED_DER = object()
+_REL_DUP_KEY = object()
+_REL_SCALAR_INST: dict[str, Any] = {"k": "scalar"}
+_REL_EMPTY_SEGS: list[Any] = []
+
+
+class _RelRefVal:
+    __slots__ = ("raw_str", "target_inst_id")
+
+    def __init__(self, target_inst_id: int, raw_str: str) -> None:
+        self.target_inst_id = target_inst_id
+        self.raw_str = raw_str
+
+
+def _raw_host_from_parsed_json_checked(parsed: Any) -> Any:
+    """Convert lossless JSON AST into plain Python host values.
+
+    Returns ``_REL_DUP_KEY`` on duplicate object keys.
+    """
+    if hasattr(parsed, "entries"):
+        out: dict[str, Any] = {}
+        for k, v in parsed.entries:
+            if k in out:
+                return _REL_DUP_KEY
+            cv = _raw_host_from_parsed_json_checked(v)
+            if cv is _REL_DUP_KEY:
+                return _REL_DUP_KEY
+            out[k] = cv
+        return out
+    if isinstance(parsed, list):
+        out_arr: list[Any] = []
+        for x in parsed:
+            cx = _raw_host_from_parsed_json_checked(x)
+            if cx is _REL_DUP_KEY:
+                return _REL_DUP_KEY
+            out_arr.append(cx)
+        return out_arr
+    return parsed
+
+
+def _rel_build_segs(node: dict[str, Any] | None) -> list[Any]:
+    if node is None or node["k"] == "scalar":
+        return []
+    if node["k"] == "rec":
+        cached = node.get("segs_cache")
+        if cached is not None:
+            return cached
+    rev: list[Any] = []
+    cur: dict[str, Any] | None = node
+    while cur is not None and cur["k"] != "scalar":
+        seg = cur.get("own_seg")
+        if seg is not None:
+            rev.append(seg)
+        cur = cur.get("parent")
+    rev.reverse()
+    if node["k"] == "rec":
+        node["segs_cache"] = rev
+    return rev
+
+
+def _rel_copy_segs(node: dict[str, Any] | None, extra: Any = None) -> list[Any]:
+    base = list(_rel_build_segs(node))
+    if extra is not None:
+        base.append(extra)
+    return base
+
+
+def _rel_compile_template(
+    parts: Sequence[Any],
+    compile_sub: Callable[[Mapping[str, Any]], dict[str, Any] | None],
+) -> tuple[list[str], list[dict[str, Any]]] | None:
+    strs: list[str] = []
+    exprs: list[dict[str, Any]] = []
+    acc = ""
+    for p in parts:
+        if is_str(p):
+            acc += p
+        elif isinstance(p, Mapping) and "e" in p:
+            ce = compile_sub(p)
+            if ce is None:
+                return None
+            strs.append(acc)
+            acc = ""
+            exprs.append(ce)
+        else:
+            return None
+    strs.append(acc)
+    return strs, exprs
+
+
+def _rel_compile_expr(
+    e: Mapping[str, Any],
+    rec: Mapping[str, Any],
+    allow_referrers: bool,
+    edge_index_map: dict[tuple[str, str], dict[str, Any]],
+    locals_map: Mapping[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    def go(x: Mapping[str, Any]) -> dict[str, Any] | None:
+        return _rel_compile_expr(x, rec, allow_referrers, edge_index_map, locals_map)
+
+    kind = e.get("e")
+    if kind == "lit":
+        v = e.get("v")
+        if v is None or is_bool(v) or is_int(v) or is_str(v):
+            return {"k": "lit", "v": v}
+        if is_float(v) and math.isfinite(v):
+            return {"k": "lit", "v": 0.0 if v == 0.0 else v}
+        return None
+    if kind == "name":
+        nm = str(e["name"])
+        loc = locals_map.get(nm)
+        if loc is not None:
+            return loc
+        sidx = rec["slot_by_name"].get(nm)
+        if sidx is not None:
+            return {"k": "slot", "idx": sidx}
+        return None
+    if kind == "ctx":
+        ctx_nm = e.get("name")
+        if ctx_nm == "$this":
+            return {"k": "this"}
+        if ctx_nm == "$parent":
+            return {"k": "parent"}
+        if ctx_nm == "$root":
+            return {"k": "root"}
+        if ctx_nm == "$key":
+            return {"k": "key"}
+        if ctx_nm == "$path":
+            return {"k": "path"}
+        return None
+    if kind == "paren":
+        return go(e["x"])
+    if kind == "template":
+        tpl = _rel_compile_template(e["parts"], go)
+        if tpl is None:
+            return None
+        return {"k": "tpl", "strs": tpl[0], "exprs": tpl[1]}
+    if kind == "if":
+        c = go(e["c"])
+        t = go(e["t"])
+        f = go(e["f"])
+        if c is None or t is None or f is None:
+            return None
+        return {"k": "if", "c": c, "t": t, "f": f}
+    if kind == "un":
+        op = e.get("op")
+        if op not in ("!", "-"):
+            return None
+        x = go(e["x"])
+        if x is None:
+            return None
+        return {"k": "un", "op": op, "x": x}
+    if kind == "bin":
+        op = e.get("op")
+        if op == "|>":
+            rhs = e["r"]
+            if rhs.get("e") == "call":
+                call_expr: dict[str, Any] = {
+                    "e": "call",
+                    "fn": rhs["fn"],
+                    "args": [e["l"], *rhs["args"]],
+                }
+            else:
+                call_expr = {"e": "call", "fn": rhs, "args": [e["l"]]}
+            return go(call_expr)
+        if op not in ("==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "&&", "||"):
+            return None
+        l_ex = go(e["l"])
+        r_ex = go(e["r"])
+        if l_ex is None or r_ex is None:
+            return None
+        return {"k": "bin", "op": op, "l": l_ex, "r": r_ex}
+    if kind == "member":
+        x = go(e["x"])
+        if x is None:
+            return None
+        return {"k": "member", "x": x, "name": str(e["name"]), "safe": bool(e.get("safe"))}
+    if kind == "call":
+        fn = e.get("fn")
+        args: Sequence[Any] = e.get("args") or ()
+        if (
+            isinstance(fn, Mapping)
+            and fn.get("e") == "member"
+            and fn.get("name") == "count"
+            and isinstance(fn.get("x"), Mapping)
+            and fn["x"].get("e") == "member"
+            and fn["x"].get("name") == "array"
+            and isinstance(fn["x"].get("x"), Mapping)
+            and fn["x"]["x"].get("e") == "name"
+            and fn["x"]["x"].get("name") == "std"
+            and len(args) == 1
+        ):
+            arg0 = args[0]
+            if isinstance(arg0, Mapping) and arg0.get("e") == "referrers":
+                if not allow_referrers:
+                    return None
+                ek = (str(arg0["type"]), str(arg0["member"]))
+                entry = edge_index_map.get(ek)
+                if entry is None:
+                    entry = {
+                        "type_name": ek[0],
+                        "member": ek[1],
+                        "idx": len(edge_index_map),
+                    }
+                    edge_index_map[ek] = entry
+                return {"k": "ref_count", "edge_idx": entry["idx"]}
+            arr = go(arg0)
+            if arr is None:
+                return None
+            return {"k": "arr_count", "arr": arr}
+        return None
+    return None
+
+
+def _rel_contains_ref(node: Mapping[str, Any]) -> bool:
+    nk = node["k"]
+    if nk == "ref":
+        return True
+    if nk == "arr":
+        return _rel_contains_ref(node["elem"])
+    if nk == "map":
+        return _rel_contains_ref(node["val"])
+    return False
+
+
+def _compile_rel_plan(
+    model: CompiledModel,
+    root_schema: SchemaType[Any] | None,
+    schemas_by_name: Mapping[str, SchemaType[Any]] | None,
+) -> dict[str, Any] | None:
+    if len(model.linked_modules) != 1:
+        return None
+    env = model.linked_entry.env
+    if env.roots or env.consts or env.funcs or env.outputs or len(env.inputs) != 1:
+        return None
+    input_decl = env.inputs.get("__value")
+    if input_decl is None or input_decl.get("fallback") is not None:
+        return None
+    root_rt = env.resolve(input_decl["type"])
+
+    schemas_map: Mapping[str, SchemaType[Any]] = schemas_by_name or {}
+    leaf_memo: dict[tuple[int, int], dict[str, Any]] = {}
+    rec_memo: dict[tuple[int, int], dict[str, Any]] = {}
+    recs: list[dict[str, Any]] = []
+    ref_nodes: list[dict[str, Any]] = []
+    edge_index_map: dict[tuple[str, str], dict[str, Any]] = {}
+    empty_locals: dict[str, dict[str, Any]] = {}
+
+    def compile_node(
+        rt: Mapping[str, Any], schema: SchemaType[Any] | None
+    ) -> dict[str, Any] | None:
+        s = _resolve_schema_target(schema, schemas_map)
+        tail = _extract_fast_tail(rt)
+        t = rt.get("t")
+        if t in ("prim", "lit", "range", "pattern"):
+            fp = _compile_fast_plan(rt, s, schemas_map, leaf_memo)
+            return {"k": "leaf", "plan": fp, "jit": _compile_fast_jit(fp)}
+        if t == "ref":
+            target = rt.get("target")
+            if not isinstance(target, Mapping) or target.get("t") != "rec":
+                return None
+            rn: dict[str, Any] = {
+                "k": "ref",
+                "target_rt": target,
+                "allowed_rec_ids": set(),
+                "tail": tail,
+            }
+            ref_nodes.append(rn)
+            return rn
+        if t == "arr":
+            elem_schema = s.meta.get("elem_schema") if s is not None else None
+            elem = compile_node(rt["elem"], elem_schema)
+            if elem is None:
+                return None
+            return {
+                "k": "arr",
+                "elem": elem,
+                "lo": rt.get("lo"),
+                "hi": rt.get("hi"),
+                "tail": tail,
+            }
+        if t == "map":
+            kt = rt["key"].get("t")
+            if kt not in ("prim", "lit", "pattern"):
+                return None
+            key_plan = _compile_fast_plan(rt["key"], None, schemas_map, leaf_memo)
+            val_schema = s.meta.get("val_schema") if s is not None else None
+            val = compile_node(rt["val"], val_schema)
+            if val is None:
+                return None
+            return {"k": "map", "key": key_plan, "val": val, "tail": tail}
+        if t == "rec":
+            if rt.get("ctx_decls") or rt.get("ctxDecls") or rt.get("ctx"):
+                return None
+            mkey = (id(rt), id(s) if s is not None else 0)
+            hit = rec_memo.get(mkey)
+            if hit is not None:
+                return {"k": "rec", "rec": hit}
+
+            rec_name = rt.get("name")
+            rec_name_str = str(rec_name) if rec_name is not None else None
+            slots: list[dict[str, Any]] = []
+            slot_by_name: dict[str, int] = {}
+            declared_set: set[str] = set()
+            dflt_indices: list[int] = []
+            der_indices: list[int] = []
+            rec: dict[str, Any] = {
+                "rec_id": len(recs),
+                "rt": rt,
+                "name": rec_name_str,
+                "open": bool(rt.get("open")),
+                "closed_suffix": f" {rec_name_str}" if rec_name_str else "",
+                "declared": None,
+                "slot_by_name": slot_by_name,
+                "slots": slots,
+                "dflt_indices": dflt_indices,
+                "der_indices": der_indices,
+                "rules": [],
+                "outbound_edges": [],
+                "has_container_slots": False,
+            }
+            recs.append(rec)
+            rec_memo[mkey] = rec
+
+            prop_schemas = (s.meta.get("prop_schemas") or {}) if s is not None else {}
+            members = rt.get("members") or ()
+            for m in members:
+                if m.get("hidden"):
+                    return None
+                conj = m.get("conj")
+                if conj and len(conj) > 1:
+                    return None
+                mk = m.get("kind")
+                if mk not in ("req", "opt", "dflt", "der"):
+                    return None
+                mtype = m.get("type")
+                if mk == "dflt" and isinstance(mtype, Mapping) and mtype.get("t") == "ref":
+                    return None
+                if mk == "der" and (
+                    not isinstance(mtype, Mapping) or mtype.get("t") in ("ref", "rec", "arr", "map")
+                ):
+                    return None
+                if mtype is None:
+                    return None
+                mname = str(m["name"])
+                mem_schema = prop_schemas.get(mname)
+                mem_node = compile_node(mtype, mem_schema)
+                if mem_node is None:
+                    return None
+                if mem_node["k"] in ("rec", "arr", "map"):
+                    rec["has_container_slots"] = True
+                idx = len(slots)
+                declared_set.add(mname)
+                slot_by_name[mname] = idx
+                slots.append({"idx": idx, "name": mname, "kind": mk, "node": mem_node})
+                if mk == "dflt":
+                    dflt_indices.append(idx)
+                elif mk == "der":
+                    der_indices.append(idx)
+
+            rec["declared"] = frozenset(declared_set)
+
+            for i, m in enumerate(members):
+                mk = m.get("kind")
+                if mk == "dflt":
+                    ce = _rel_compile_expr(m["dflt"], rec, False, edge_index_map, empty_locals)
+                    if ce is None:
+                        return None
+                    slots[i]["dflt_expr"] = ce
+                elif mk == "der":
+                    ce = _rel_compile_expr(m["expr"], rec, False, edge_index_map, empty_locals)
+                    if ce is None:
+                        return None
+                    slots[i]["der_expr"] = ce
+
+            def compile_assert(
+                a_name: str,
+                a_cond: Mapping[str, Any],
+                a_tail: Mapping[str, Any] | None,
+                origin: str | None,
+                menv: Any,
+            ) -> dict[str, Any] | None:
+                prefix = origin or rec_name_str
+                if not prefix:
+                    return None
+                cond = _rel_compile_expr(a_cond, rec, True, edge_index_map, empty_locals)
+                if cond is None:
+                    return None
+                if a_tail is None:
+                    diag: dict[str, Any] = {"k": "none", "name": a_name}
+                elif a_tail.get("t") == "inline":
+                    sev = str(a_tail["severity"])
+                    tpl = _rel_compile_template(
+                        a_tail["template"],
+                        lambda ex: _rel_compile_expr(ex, rec, True, edge_index_map, empty_locals),
+                    )
+                    if tpl is None:
+                        return None
+                    diag = {"k": "tpl", "severity": sev, "strs": tpl[0], "exprs": tpl[1]}
+                elif a_tail.get("t") == "ref":
+                    diag_map = menv.diags if menv is not None else env.diags
+                    ddef = diag_map.get(a_tail["name"])
+                    if ddef is None or len(ddef["params"]) != len(a_tail.get("args") or ()):
+                        return None
+                    param_locals: dict[str, dict[str, Any]] = {}
+                    for pdecl, arg_ast in zip(ddef["params"], a_tail["args"], strict=True):
+                        arg_ex = _rel_compile_expr(arg_ast, rec, True, edge_index_map, empty_locals)
+                        if arg_ex is None:
+                            return None
+                        param_locals[str(pdecl["name"])] = arg_ex
+
+                    def _compile_diag_arg_expr(
+                        ex: Mapping[str, Any],
+                        pl: Mapping[str, dict[str, Any]] = param_locals,
+                    ) -> dict[str, Any] | None:
+                        return _rel_compile_expr(ex, rec, True, edge_index_map, pl)
+
+                    tpl = _rel_compile_template(ddef["template"], _compile_diag_arg_expr)
+                    if tpl is None:
+                        return None
+                    diag = {
+                        "k": "tpl",
+                        "severity": str(ddef["severity"]),
+                        "strs": tpl[0],
+                        "exprs": tpl[1],
+                    }
+                else:
+                    return None
+                return {
+                    "k": "assert",
+                    "name": a_name,
+                    "id": f"{prefix}.{a_name}",
+                    "cond": cond,
+                    "diag": diag,
+                }
+
+            for a in rt.get("asserts") or ():
+                ak = a.get("kind")
+                if ak == "assert":
+                    r = compile_assert(
+                        str(a["name"]), a["cond"], a.get("tail"), a.get("origin"), a.get("menv")
+                    )
+                    if r is None:
+                        return None
+                    rec["rules"].append(r)
+                elif ak == "when":
+                    wcond = _rel_compile_expr(a["cond"], rec, True, edge_index_map, empty_locals)
+                    if wcond is None:
+                        return None
+                    w_asserts: list[dict[str, Any]] = []
+                    for b in a.get("body") or ():
+                        if b.get("m") != "assert":
+                            return None
+                        r = compile_assert(
+                            str(b["name"]),
+                            b["cond"],
+                            b.get("tail"),
+                            a.get("origin"),
+                            a.get("menv"),
+                        )
+                        if r is None:
+                            return None
+                        w_asserts.append(r)
+                    rec["rules"].append({"k": "when", "cond": wcond, "asserts": w_asserts})
+                else:
+                    return None
+
+            return {"k": "rec", "rec": rec}
+        return None
+
+    root_node = compile_node(root_rt, root_schema)
+    if root_node is None or root_node["k"] == "ref":
+        return None
+
+    for rn in ref_nodes:
+        allowed: set[int] = rn["allowed_rec_ids"]
+        target_rt = rn["target_rt"]
+        for rec in recs:
+            if subsumes(env, rec["rt"], target_rt):
+                allowed.add(rec["rec_id"])
+
+    for edge in edge_index_map.values():
+        tname = edge["type_name"]
+        mname = edge["member"]
+        eidx = edge["idx"]
+        for rec in recs:
+            if rec["name"] != tname:
+                continue
+            sidx = rec["slot_by_name"].get(mname)
+            if sidx is None:
+                continue
+            snode = rec["slots"][sidx]["node"]
+            if snode["k"] == "ref":
+                rec["outbound_edges"].append((sidx, eidx))
+            elif _rel_contains_ref(snode):
+                return None
+
+    return {"root": root_node, "recs": recs, "num_edges": len(edge_index_map)}
+
+
+def _rel_eq(a: Any, b: Any) -> bool | object:
+    if isinstance(a, _RelRefVal) or isinstance(b, _RelRefVal):
+        id_a = (
+            a.target_inst_id
+            if isinstance(a, _RelRefVal)
+            else (a["inst_id"] if isinstance(a, dict) and a.get("k") == "rec" else -1)
+        )
+        id_b = (
+            b.target_inst_id
+            if isinstance(b, _RelRefVal)
+            else (b["inst_id"] if isinstance(b, dict) and b.get("k") == "rec" else -1)
+        )
+        if id_a < 0 or id_b < 0:
+            return _REL_FALLBACK
+        return id_a == id_b
+    if a is _REL_ABSENT or b is _REL_ABSENT:
+        return _REL_FALLBACK
+    if a is None or b is None:
+        return a is b
+    ta = type(a)
+    tb = type(b)
+    if ta is bool or tb is bool:
+        return ta is tb and a is b
+    if ta is int and tb is int:
+        return a == b
+    if ta is float and tb is float:
+        return a == b
+    if ta is str and tb is str:
+        return a == b
+    return _REL_FALLBACK
+
+
+def _rel_cmp(a: Any, b: Any) -> int | object:
+    ta = type(a)
+    tb = type(b)
+    if ta is int and tb is int:
+        return -1 if a < b else (1 if a > b else 0)
+    if ta is float and tb is float:
+        return -1 if a < b else (1 if a > b else 0)
+    if ta is str and tb is str:
+        return -1 if a < b else (1 if a > b else 0)
+    return _REL_FALLBACK
+
+
+def _rel_to_str(v: Any) -> str | object:
+    tv = type(v)
+    if tv is str:
+        return v
+    if tv is bool:
+        return "true" if v else "false"
+    if tv is int:
+        return str(v)
+    if tv is float:
+        return js_num_str(0.0 if v == 0.0 else v)
+    return _REL_FALLBACK
+
+
+def _is_ascii_ident_start(ch: int) -> bool:
+    return (65 <= ch <= 90) or (97 <= ch <= 122) or ch == 95
+
+
+def _is_ascii_ident_cont(ch: int) -> bool:
+    return (65 <= ch <= 90) or (97 <= ch <= 122) or (48 <= ch <= 57) or ch == 95
+
+
+def _resolve_rel_canonical_path(
+    raw_s: str, root_inst: dict[str, Any]
+) -> tuple[str, dict[str, Any] | None]:
+    n = len(raw_s)
+    if n == 0:
+        return ("fallback", None)
+    if raw_s[0] != "$":
+        if raw_s.startswith("__value"):
+            return ("fallback", None)
+        if not _is_ascii_ident_start(ord(raw_s[0])):
+            return ("fallback", None)
+        pos = 1
+        while pos < n and _is_ascii_ident_cont(ord(raw_s[pos])):
+            pos += 1
+        while pos < n:
+            ch = raw_s[pos]
+            if ch == ".":
+                pos += 1
+                if pos >= n or not _is_ascii_ident_start(ord(raw_s[pos])):
+                    return ("fallback", None)
+                pos += 1
+                while pos < n and _is_ascii_ident_cont(ord(raw_s[pos])):
+                    pos += 1
+            elif ch == "[":
+                close = raw_s.find("]", pos + 1)
+                if close < 0:
+                    return ("fallback", None)
+                if raw_s[pos + 1] == '"':
+                    if close <= pos + 2 or raw_s[close - 1] != '"':
+                        return ("fallback", None)
+                    for q in range(pos + 2, close - 1):
+                        qc = ord(raw_s[q])
+                        if qc == 34 or qc == 92 or qc < 32:
+                            return ("fallback", None)
+                else:
+                    if close == pos + 1:
+                        return ("fallback", None)
+                    if close - (pos + 1) > 1 and raw_s[pos + 1] == "0":
+                        return ("fallback", None)
+                    for q in range(pos + 1, close):
+                        qc = ord(raw_s[q])
+                        if qc < 48 or qc > 57:
+                            return ("fallback", None)
+                pos = close + 1
+            else:
+                return ("fallback", None)
+        return ("dangling", None)
+
+    pos = 1
+    cur: dict[str, Any] = root_inst
+    dangling = False
+    while pos < n:
+        ch = raw_s[pos]
+        if ch == ".":
+            pos += 1
+            if pos >= n or not _is_ascii_ident_start(ord(raw_s[pos])):
+                return ("fallback", None)
+            start = pos
+            pos += 1
+            while pos < n and _is_ascii_ident_cont(ord(raw_s[pos])):
+                pos += 1
+            if dangling:
+                continue
+            name = raw_s[start:pos]
+            if cur["k"] != "rec" or name in ("true", "false", "null"):
+                dangling = True
+                continue
+            rec_plan = cur["rec_plan"]
+            sidx = rec_plan["slot_by_name"].get(name)
+            if sidx is None:
+                dangling = True
+                continue
+            snode = rec_plan["slots"][sidx]["node"]
+            if snode["k"] == "ref":
+                return ("fallback", None)
+            sv = cur["slots"][sidx]
+            if sv is _REL_UNFORCED_DER or sv is _REL_UNFORCED_DFLT:
+                return ("fallback", None)
+            if sv is _REL_ABSENT or sv is _REL_TAINT:
+                dangling = True
+                continue
+            if snode["k"] == "leaf":
+                cur = _REL_SCALAR_INST
+            else:
+                scont = cur["slot_containers"]
+                sub = scont[sidx] if scont is not None else None
+                if sub is None:
+                    dangling = True
+                    continue
+                cur = sub
+        elif ch == "[":
+            close = raw_s.find("]", pos + 1)
+            if close < 0:
+                return ("fallback", None)
+            if raw_s[pos + 1] == '"':
+                if close <= pos + 2 or raw_s[close - 1] != '"':
+                    return ("fallback", None)
+                for q in range(pos + 2, close - 1):
+                    qc = ord(raw_s[q])
+                    if qc == 34 or qc == 92 or qc < 32:
+                        return ("fallback", None)
+                key = raw_s[pos + 2 : close - 1]
+                pos = close + 1
+                if dangling:
+                    continue
+                ck = cur["k"]
+                if ck == "map":
+                    hit = cur["entries_map"].get(key)
+                    if hit is None:
+                        dangling = True
+                        continue
+                    cur = hit
+                elif ck == "rec":
+                    if dot_spellable(key):
+                        dangling = True
+                        continue
+                    rec_plan = cur["rec_plan"]
+                    sidx = rec_plan["slot_by_name"].get(key)
+                    if sidx is None:
+                        dangling = True
+                        continue
+                    snode = rec_plan["slots"][sidx]["node"]
+                    if snode["k"] == "ref":
+                        return ("fallback", None)
+                    sv = cur["slots"][sidx]
+                    if sv is _REL_UNFORCED_DER or sv is _REL_UNFORCED_DFLT:
+                        return ("fallback", None)
+                    if sv is _REL_ABSENT or sv is _REL_TAINT:
+                        dangling = True
+                        continue
+                    if snode["k"] == "leaf":
+                        cur = _REL_SCALAR_INST
+                    else:
+                        scont = cur["slot_containers"]
+                        sub = scont[sidx] if scont is not None else None
+                        if sub is None:
+                            dangling = True
+                            continue
+                        cur = sub
+                else:
+                    dangling = True
+            else:
+                if close == pos + 1:
+                    return ("fallback", None)
+                if close - (pos + 1) > 1 and raw_s[pos + 1] == "0":
+                    return ("fallback", None)
+                idx = 0
+                for q in range(pos + 1, close):
+                    qc = ord(raw_s[q])
+                    if qc < 48 or qc > 57:
+                        return ("fallback", None)
+                    idx = idx * 10 + (qc - 48)
+                pos = close + 1
+                if dangling:
+                    continue
+                if cur["k"] != "arr":
+                    dangling = True
+                    continue
+                items = cur["items"]
+                item = items[idx] if idx < len(items) else None
+                if item is None:
+                    dangling = True
+                    continue
+                cur = item
+        else:
+            return ("fallback", None)
+    return ("dangling", None) if dangling else ("found", cur)
+
+
+def _run_rel_fast(
+    plan: dict[str, Any],
+    raw_root: Any,
+    *,
+    from_json: bool,
+    need_output: bool,
+    use_ref_path: bool,
+) -> Any:
+    if isinstance(raw_root, QuantityValue) or (
+        dataclasses.is_dataclass(raw_root) and not isinstance(raw_root, type)
+    ):
+        return _REL_FALLBACK
+
+    diags: list[dict[str, Any]] = []
+    instances: list[dict[str, Any]] = []
+    pending_refs: list[dict[str, Any]] = []
+    fallback_needed = False
+
+    def bind_node(
+        raw: Any,
+        node: dict[str, Any],
+        parent: dict[str, Any] | None,
+        own_seg: Any,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        nonlocal fallback_needed
+        if fallback_needed:
+            return _REL_TAINT, None
+        nk = node["k"]
+        if nk == "leaf":
+            if not from_json:
+                jit = node["jit"]
+                if jit is not None:
+                    out = jit[1](raw)
+                    if out is not _FAST_TAINT:
+                        return out, _REL_SCALAR_INST
+            tmp_diags: list[dict[str, Any]] = []
+            out = _fast_bind(raw, node["plan"], _REL_EMPTY_SEGS, tmp_diags, from_json=from_json)
+            if out is _FAST_TAINT or tmp_diags:
+                _fast_bind(
+                    raw,
+                    node["plan"],
+                    _rel_copy_segs(parent, own_seg),
+                    diags,
+                    from_json=from_json,
+                )
+                return _REL_TAINT, None
+            return out, _REL_SCALAR_INST
+        if nk == "ref":
+            if not is_str(raw) and not isinstance(raw, str):
+                _fast_bind_tail_fail(
+                    node["tail"], _rel_copy_segs(parent, own_seg), diags, "expected reference path"
+                )
+                return _REL_TAINT, None
+            raw_s = raw if type(raw) is str else str(raw)
+            return raw_s, None
+        if nk == "arr":
+            if type(raw) is not list and not isinstance(raw, list):
+                _fast_bind_tail_fail(
+                    node["tail"], _rel_copy_segs(parent, own_seg), diags, "expected array"
+                )
+                return _REL_TAINT, None
+            lo = node["lo"]
+            hi = node["hi"]
+            rlen = len(raw)
+            if (lo is not None and rlen < lo) or (hi is not None and rlen > hi):
+                _fast_bind_tail_fail(
+                    node["tail"],
+                    _rel_copy_segs(parent, own_seg),
+                    diags,
+                    f"array size {rlen} outside {lo}..{hi}",
+                )
+                return _REL_TAINT, None
+            items_cont: list[dict[str, Any] | None] = [None] * rlen
+            arr_inst: dict[str, Any] = {
+                "k": "arr",
+                "parent": parent,
+                "own_seg": own_seg,
+                "items": items_cont,
+            }
+            out_arr: list[Any] | None = [] if need_output else None
+            elem_node = node["elem"]
+            elem_is_ref = elem_node["k"] == "ref"
+            for idx, item in enumerate(raw):
+                r_val, r_cont = bind_node(item, elem_node, arr_inst, idx)
+                if fallback_needed:
+                    return _REL_TAINT, None
+                items_cont[idx] = r_cont
+                if r_val is not _REL_TAINT:
+                    if elem_is_ref:
+                        pending_refs.append(
+                            {
+                                "inst": None,
+                                "slot_idx": -1,
+                                "raw_str": r_val,
+                                "tail": elem_node["tail"],
+                                "allowed_rec_ids": elem_node["allowed_rec_ids"],
+                                "own_seg": idx,
+                                "container": arr_inst,
+                                "out_arr": out_arr,
+                                "arr_idx": len(out_arr) if out_arr is not None else idx,
+                            }
+                        )
+                    if out_arr is not None:
+                        out_arr.append(r_val)
+            return (out_arr if out_arr is not None else True), arr_inst
+        if nk == "map":
+            if type(raw) is not dict and (
+                not isinstance(raw, Mapping) or isinstance(raw, QuantityValue)
+            ):
+                _fast_bind_tail_fail(
+                    node["tail"], _rel_copy_segs(parent, own_seg), diags, "expected map"
+                )
+                return _REL_TAINT, None
+            entries_map: dict[str, dict[str, Any]] = {}
+            map_inst: dict[str, Any] = {
+                "k": "map",
+                "parent": parent,
+                "own_seg": own_seg,
+                "entries_map": entries_map,
+            }
+            out_map: dict[str, Any] | None = {} if need_output else None
+            key_plan = node["key"]
+            val_node = node["val"]
+            val_is_ref = val_node["k"] == "ref"
+            simple_str_key = key_plan["t"] == "prim" and key_plan["name"] == "string"
+            for mk, mv in raw.items():
+                if not is_str(mk):
+                    diags.append(
+                        {
+                            "severity": "error",
+                            "message": "expected string map key",
+                            "segs": _rel_copy_segs(map_inst),
+                            "code": "E4001",
+                        }
+                    )
+                    continue
+                if not simple_str_key:
+                    k_diags: list[dict[str, Any]] = []
+                    if (
+                        _fast_bind(mk, key_plan, _REL_EMPTY_SEGS, k_diags, from_json=False)
+                        is _FAST_TAINT
+                        or k_diags
+                    ):
+                        _fast_bind(mk, key_plan, _rel_copy_segs(map_inst), diags, from_json=False)
+                        continue
+                seg = Key(mk)
+                r_val, r_cont = bind_node(mv, val_node, map_inst, seg)
+                if fallback_needed:
+                    return _REL_TAINT, None
+                if r_val is not _REL_TAINT:
+                    if r_cont is not None:
+                        entries_map[mk] = r_cont
+                    if out_map is not None:
+                        out_map[mk] = r_val
+                    if val_is_ref:
+                        pending_refs.append(
+                            {
+                                "inst": None,
+                                "slot_idx": -1,
+                                "raw_str": r_val,
+                                "tail": val_node["tail"],
+                                "allowed_rec_ids": val_node["allowed_rec_ids"],
+                                "own_seg": seg,
+                                "container": map_inst,
+                                "out_map": out_map,
+                                "map_key": mk,
+                            }
+                        )
+            return (out_map if out_map is not None else True), map_inst
+        if nk == "rec":
+            if isinstance(raw, QuantityValue) or (
+                dataclasses.is_dataclass(raw) and not isinstance(raw, type)
+            ):
+                fallback_needed = True
+                return _REL_TAINT, None
+            if type(raw) is not dict and not isinstance(raw, Mapping):
+                diags.append(
+                    {
+                        "severity": "error",
+                        "message": "expected record",
+                        "segs": _rel_copy_segs(parent, own_seg),
+                        "code": "E4001",
+                    }
+                )
+                return _REL_TAINT, None
+            rec = node["rec"]
+            rec_slots_desc = rec["slots"]
+            slot_count = len(rec_slots_desc)
+            slots: list[Any] = [
+                _REL_UNFORCED_DFLT
+                if sd["kind"] == "dflt"
+                else (_REL_UNFORCED_DER if sd["kind"] == "der" else _REL_ABSENT)
+                for sd in rec_slots_desc
+            ]
+            slot_containers: list[dict[str, Any] | None] | None = (
+                [None] * slot_count if rec["has_container_slots"] else None
+            )
+            out_obj: dict[str, Any] | None = {} if need_output else None
+            inst: dict[str, Any] = {
+                "k": "rec",
+                "inst_id": len(instances),
+                "rec_plan": rec,
+                "parent": parent,
+                "own_seg": own_seg,
+                "segs_cache": None,
+                "slots": slots,
+                "slot_containers": slot_containers,
+                "out_obj": out_obj,
+                "open_extras": None,
+            }
+            instances.append(inst)
+
+            slot_by_name = rec["slot_by_name"]
+            is_open = rec["open"]
+            closed_suffix = rec["closed_suffix"]
+            for k, raw_v in raw.items():
+                if raw_v is UNSET:
+                    continue
+                if not is_str(k):
+                    diags.append(
+                        {
+                            "severity": "error",
+                            "message": "expected string member key",
+                            "segs": _rel_copy_segs(inst),
+                            "code": "E4001",
+                        }
+                    )
+                    continue
+                sidx = slot_by_name.get(k)
+                if sidx is None:
+                    if is_open:
+                        if out_obj is not None:
+                            out_obj[k] = raw_v
+                        else:
+                            extras = inst["open_extras"]
+                            if extras is None:
+                                extras = set()
+                                inst["open_extras"] = extras
+                            extras.add(k)
+                    else:
+                        diags.append(
+                            {
+                                "severity": "error",
+                                "message": f"undeclared member {k} on closed record{closed_suffix}",
+                                "segs": _rel_copy_segs(inst, k),
+                                "code": "E4003",
+                            }
+                        )
+                    continue
+                sd = rec_slots_desc[sidx]
+                if sd["kind"] == "der":
+                    fallback_needed = True
+                    return _REL_TAINT, None
+                snode = sd["node"]
+                snk = snode["k"]
+                if snk == "leaf":
+                    if not from_json:
+                        jit = snode["jit"]
+                        if jit is not None:
+                            out_l = jit[1](raw_v)
+                            if out_l is not _FAST_TAINT:
+                                slots[sidx] = out_l
+                                if out_obj is not None:
+                                    out_obj[k] = out_l
+                                continue
+                    tmp_diags = []
+                    out_l = _fast_bind(
+                        raw_v, snode["plan"], _REL_EMPTY_SEGS, tmp_diags, from_json=from_json
+                    )
+                    if out_l is _FAST_TAINT or tmp_diags:
+                        _fast_bind(
+                            raw_v,
+                            snode["plan"],
+                            _rel_copy_segs(inst, k),
+                            diags,
+                            from_json=from_json,
+                        )
+                        slots[sidx] = _REL_TAINT
+                        continue
+                    slots[sidx] = out_l
+                    if out_obj is not None:
+                        out_obj[k] = out_l
+                    continue
+                if snk == "ref":
+                    if not is_str(raw_v) and not isinstance(raw_v, str):
+                        _fast_bind_tail_fail(
+                            snode["tail"],
+                            _rel_copy_segs(inst, k),
+                            diags,
+                            "expected reference path",
+                        )
+                        slots[sidx] = _REL_TAINT
+                        continue
+                    raw_s = raw_v if type(raw_v) is str else str(raw_v)
+                    slots[sidx] = _REL_UNFORCED_DER
+                    pending_refs.append(
+                        {
+                            "inst": inst,
+                            "slot_idx": sidx,
+                            "raw_str": raw_s,
+                            "tail": snode["tail"],
+                            "allowed_rec_ids": snode["allowed_rec_ids"],
+                            "own_seg": k,
+                            "container": inst,
+                        }
+                    )
+                    if out_obj is not None:
+                        out_obj[k] = RefPath(raw_s) if use_ref_path else raw_s
+                    continue
+                r_val, r_cont = bind_node(raw_v, snode, inst, k)
+                if fallback_needed:
+                    return _REL_TAINT, None
+                slots[sidx] = r_val
+                if slot_containers is not None:
+                    slot_containers[sidx] = r_cont
+                if r_val is not _REL_TAINT and out_obj is not None:
+                    out_obj[k] = r_val
+
+            for i in range(slot_count):
+                sd = rec_slots_desc[i]
+                if sd["kind"] == "req" and slots[i] is _REL_ABSENT:
+                    slots[i] = _REL_TAINT
+                    diags.append(
+                        {
+                            "severity": "error",
+                            "message": f"required member {sd['name']} missing",
+                            "segs": _rel_copy_segs(inst, sd["name"]),
+                            "code": "E4002",
+                        }
+                    )
+            return (out_obj if out_obj is not None else True), inst
+        fallback_needed = True
+        return _REL_TAINT, None
+
+    root_val, root_container = bind_node(raw_root, plan["root"], None, None)
+    if fallback_needed:
+        return _REL_FALLBACK
+
+    if root_container is not None:
+        any_behavior: bool | None = None
+
+        def has_rec_behavior() -> bool:
+            nonlocal any_behavior
+            if any_behavior is None:
+                any_behavior = any(
+                    r["rules"] or r["der_indices"] or r["dflt_indices"] for r in plan["recs"]
+                )
+            return any_behavior
+
+        for pr in pending_refs:
+            raw_s = pr["raw_str"]
+            status, target_node = _resolve_rel_canonical_path(raw_s, root_container)
+            if status == "fallback":
+                return _REL_FALLBACK
+            pslot = pr["slot_idx"]
+            if status == "dangling":
+                if pslot < 0 and has_rec_behavior():
+                    return _REL_FALLBACK
+                diags.append(
+                    {
+                        "severity": "error",
+                        "message": f"dangling reference {raw_s}",
+                        "segs": _rel_copy_segs(pr["container"], pr["own_seg"]),
+                        "code": "E6002",
+                    }
+                )
+                if pslot >= 0:
+                    pr["inst"]["slots"][pslot] = _REL_TAINT
+                continue
+            if (
+                target_node is None
+                or target_node["k"] != "rec"
+                or target_node["rec_plan"]["rec_id"] not in pr["allowed_rec_ids"]
+            ):
+                if pslot < 0 and has_rec_behavior():
+                    return _REL_FALLBACK
+                _fast_bind_tail_fail(
+                    pr["tail"],
+                    _rel_copy_segs(pr["container"], pr["own_seg"]),
+                    diags,
+                    f"reference target {raw_s} does not satisfy expected type",
+                )
+                if pslot >= 0:
+                    pr["inst"]["slots"][pslot] = _REL_TAINT
+                continue
+            ref_val = _RelRefVal(target_node["inst_id"], raw_s)
+            if pslot >= 0:
+                pinst = pr["inst"]
+                pinst["slots"][pslot] = ref_val
+                p_out = pinst["out_obj"]
+                if p_out is not None:
+                    p_out[pinst["rec_plan"]["slots"][pslot]["name"]] = (
+                        RefPath(raw_s) if use_ref_path else raw_s
+                    )
+            else:
+                out_arr = pr.get("out_arr")
+                if out_arr is not None:
+                    out_arr[pr["arr_idx"]] = RefPath(raw_s) if use_ref_path else raw_s
+                else:
+                    out_map = pr.get("out_map")
+                    if out_map is not None:
+                        out_map[pr["map_key"]] = RefPath(raw_s) if use_ref_path else raw_s
+
+    num_inst = len(instances)
+    edge_counts: list[int] | None = None
+
+    def force_slot(inst: dict[str, Any], idx: int) -> Any:
+        nonlocal fallback_needed
+        cur = inst["slots"][idx]
+        if cur is _REL_FORCING:
+            fallback_needed = True
+            return _REL_TAINT
+        if cur is not _REL_UNFORCED_DFLT and cur is not _REL_UNFORCED_DER:
+            return cur
+        sd = inst["rec_plan"]["slots"][idx]
+        ex = sd["dflt_expr"] if cur is _REL_UNFORCED_DFLT else sd["der_expr"]
+        inst["slots"][idx] = _REL_FORCING
+        raw_val = eval_expr(ex, inst)
+        if raw_val is _REL_TAINT or fallback_needed:
+            inst["slots"][idx] = _REL_TAINT
+            return _REL_TAINT
+        snode = sd["node"]
+        if snode["k"] != "leaf":
+            fallback_needed = True
+            inst["slots"][idx] = _REL_TAINT
+            return _REL_TAINT
+        jit = snode["jit"]
+        if jit is not None:
+            out_v = jit[1](raw_val)
+            if out_v is not _FAST_TAINT:
+                inst["slots"][idx] = out_v
+                if inst["out_obj"] is not None:
+                    inst["out_obj"][sd["name"]] = out_v
+                return out_v
+        tmp_diags: list[dict[str, Any]] = []
+        out_v = _fast_bind(raw_val, snode["plan"], _REL_EMPTY_SEGS, tmp_diags, from_json=False)
+        if out_v is _FAST_TAINT or tmp_diags:
+            _fast_bind(
+                raw_val, snode["plan"], _rel_copy_segs(inst, sd["name"]), diags, from_json=False
+            )
+            inst["slots"][idx] = _REL_TAINT
+            return _REL_TAINT
+        inst["slots"][idx] = out_v
+        if inst["out_obj"] is not None:
+            inst["out_obj"][sd["name"]] = out_v
+        return out_v
+
+    def eval_expr(ex: dict[str, Any], inst: dict[str, Any]) -> Any:
+        nonlocal fallback_needed
+        if fallback_needed:
+            return _REL_TAINT
+        ek = ex["k"]
+        if ek == "lit":
+            return ex["v"]
+        if ek == "this":
+            return inst
+        if ek == "parent":
+            par = inst["parent"]
+            if par is not None and par["k"] == "rec":
+                return par
+            fallback_needed = True
+            return _REL_TAINT
+        if ek == "root":
+            if root_container is not None and root_container["k"] == "rec":
+                return root_container
+            fallback_needed = True
+            return _REL_TAINT
+        if ek == "key":
+            par = inst["parent"]
+            if par is None:
+                fallback_needed = True
+                return _REL_TAINT
+            psegs = _rel_build_segs(inst)
+            parsegs = _rel_build_segs(par) if par["k"] != "scalar" else None
+            if parsegs is None or len(psegs) < len(parsegs) + 2:
+                fallback_needed = True
+                return _REL_TAINT
+            seg = psegs[-1]
+            return seg.k if isinstance(seg, Key) else seg
+        if ek == "path":
+            psegs = _rel_build_segs(inst)
+            return "$" if not psegs else path_str(["$", *psegs])
+        if ek == "slot":
+            return force_slot(inst, ex["idx"])
+        if ek == "member":
+            xv = eval_expr(ex["x"], inst)
+            if xv is _REL_TAINT or fallback_needed:
+                return _REL_TAINT
+            if ex["safe"] and (xv is None or xv is _REL_ABSENT):
+                return _REL_ABSENT
+            if isinstance(xv, _RelRefVal):
+                target = instances[xv.target_inst_id]
+            elif isinstance(xv, dict) and xv.get("k") == "rec":
+                target = xv
+            else:
+                fallback_needed = True
+                return _REL_TAINT
+            trec = target["rec_plan"]
+            sidx = trec["slot_by_name"].get(ex["name"])
+            if sidx is None:
+                if trec["open"]:
+                    tobj = target["out_obj"]
+                    textras = target["open_extras"]
+                    if (tobj is not None and ex["name"] in tobj) or (
+                        textras is not None and ex["name"] in textras
+                    ):
+                        fallback_needed = True
+                        return _REL_TAINT
+                return _REL_ABSENT
+            return force_slot(target, sidx)
+        if ek == "tpl":
+            strs = ex["strs"]
+            exprs = ex["exprs"]
+            out = strs[0]
+            for idx_p, sub_ex in enumerate(exprs):
+                vv = eval_expr(sub_ex, inst)
+                if vv is _REL_TAINT or fallback_needed:
+                    return _REL_TAINT
+                sv = _rel_to_str(vv)
+                if sv is _REL_FALLBACK:
+                    fallback_needed = True
+                    return _REL_TAINT
+                out += str(sv) + strs[idx_p + 1]
+            return out
+        if ek == "if":
+            cv = eval_expr(ex["c"], inst)
+            if cv is _REL_TAINT or fallback_needed:
+                return _REL_TAINT
+            if type(cv) is not bool:
+                fallback_needed = True
+                return _REL_TAINT
+            return eval_expr(ex["t"] if cv else ex["f"], inst)
+        if ek == "un":
+            xv = eval_expr(ex["x"], inst)
+            if xv is _REL_TAINT or fallback_needed:
+                return _REL_TAINT
+            op = ex["op"]
+            if op == "!":
+                if type(xv) is not bool:
+                    fallback_needed = True
+                    return _REL_TAINT
+                return not xv
+            if type(xv) is int:
+                return -xv
+            if type(xv) is float:
+                ans = -xv
+                if not math.isfinite(ans):
+                    fallback_needed = True
+                    return _REL_TAINT
+                return 0.0 if ans == 0.0 else ans
+            fallback_needed = True
+            return _REL_TAINT
+        if ek == "bin":
+            op = ex["op"]
+            if op == "&&" or op == "||":
+                lv = eval_expr(ex["l"], inst)
+                if lv is _REL_TAINT or fallback_needed:
+                    return _REL_TAINT
+                if type(lv) is not bool:
+                    fallback_needed = True
+                    return _REL_TAINT
+                if op == "&&" and not lv:
+                    return False
+                if op == "||" and lv:
+                    return True
+                rv = eval_expr(ex["r"], inst)
+                if rv is _REL_TAINT or fallback_needed:
+                    return _REL_TAINT
+                if type(rv) is not bool:
+                    fallback_needed = True
+                    return _REL_TAINT
+                return rv
+            lv = eval_expr(ex["l"], inst)
+            if lv is _REL_TAINT or fallback_needed:
+                return _REL_TAINT
+            rv = eval_expr(ex["r"], inst)
+            if rv is _REL_TAINT or fallback_needed:
+                return _REL_TAINT
+            if op == "==" or op == "!=":
+                eq = _rel_eq(lv, rv)
+                if eq is _REL_FALLBACK:
+                    fallback_needed = True
+                    return _REL_TAINT
+                return eq if op == "==" else not eq
+            if op in ("<", "<=", ">", ">="):
+                cmp_res = _rel_cmp(lv, rv)
+                if not isinstance(cmp_res, int):
+                    fallback_needed = True
+                    return _REL_TAINT
+                ci = cmp_res
+                if op == "<":
+                    return ci < 0
+                if op == "<=":
+                    return ci <= 0
+                if op == ">":
+                    return ci > 0
+                return ci >= 0
+            tl = type(lv)
+            tr = type(rv)
+            if tl is int and tr is int:
+                return lv + rv if op == "+" else (lv - rv if op == "-" else lv * rv)
+            if tl is float and tr is float:
+                ans = lv + rv if op == "+" else (lv - rv if op == "-" else lv * rv)
+                if not math.isfinite(ans):
+                    fallback_needed = True
+                    return _REL_TAINT
+                return 0.0 if ans == 0.0 else ans
+            fallback_needed = True
+            return _REL_TAINT
+        if ek == "ref_count":
+            if edge_counts is None:
+                return 0
+            return edge_counts[ex["edge_idx"] * num_inst + inst["inst_id"]]
+        if ek == "arr_count":
+            av = eval_expr(ex["arr"], inst)
+            if av is _REL_TAINT or fallback_needed:
+                return _REL_TAINT
+            if not isinstance(av, list):
+                fallback_needed = True
+                return _REL_TAINT
+            return len(av)
+        fallback_needed = True
+        return _REL_TAINT
+
+    for inst in instances:
+        for didx in inst["rec_plan"]["dflt_indices"]:
+            if inst["slots"][didx] is _REL_UNFORCED_DFLT:
+                force_slot(inst, didx)
+                if fallback_needed:
+                    return _REL_FALLBACK
+
+    for inst in instances:
+        for didx in inst["rec_plan"]["der_indices"]:
+            if inst["slots"][didx] is _REL_UNFORCED_DER:
+                force_slot(inst, didx)
+                if fallback_needed:
+                    return _REL_FALLBACK
+
+    num_edges = plan["num_edges"]
+    if num_edges > 0 and num_inst > 0:
+        edge_counts = [0] * (num_edges * num_inst)
+        for inst in instances:
+            edges = inst["rec_plan"]["outbound_edges"]
+            if not edges:
+                continue
+            slots = inst["slots"]
+            for sidx, eidx in edges:
+                val = slots[sidx]
+                if isinstance(val, _RelRefVal):
+                    edge_counts[eidx * num_inst + val.target_inst_id] += 1
+
+    def run_assert(inst: dict[str, Any], rule: dict[str, Any]) -> None:
+        nonlocal fallback_needed
+        cv = eval_expr(rule["cond"], inst)
+        if cv is _REL_TAINT or fallback_needed:
+            return
+        if type(cv) is not bool:
+            fallback_needed = True
+            return
+        if cv:
+            return
+        rdiag = rule["diag"]
+        if rdiag["k"] == "none":
+            diags.append(
+                {
+                    "severity": "error",
+                    "id": rule["id"],
+                    "message": f"assert {rdiag['name']} failed",
+                    "segs": list(_rel_build_segs(inst)),
+                    "code": "E6001",
+                }
+            )
+            return
+        strs = rdiag["strs"]
+        exprs = rdiag["exprs"]
+        msg = strs[0]
+        for idx_p, sub_ex in enumerate(exprs):
+            vv = eval_expr(sub_ex, inst)
+            if vv is _REL_TAINT or fallback_needed:
+                fallback_needed = True
+                return
+            sv = _rel_to_str(vv)
+            if sv is _REL_FALLBACK:
+                fallback_needed = True
+                return
+            msg += str(sv) + strs[idx_p + 1]
+        sev = rdiag["severity"]
+        code = "E6001" if sev == "error" else ("W6001" if sev == "warn" else "I6001")
+        diags.append(
+            {
+                "severity": sev,
+                "id": rule["id"],
+                "message": msg,
+                "segs": list(_rel_build_segs(inst)),
+                "code": code,
+            }
+        )
+
+    for inst in instances:
+        for r in inst["rec_plan"]["rules"]:
+            if r["k"] == "assert":
+                run_assert(inst, r)
+                if fallback_needed:
+                    return _REL_FALLBACK
+            else:
+                cv = eval_expr(r["cond"], inst)
+                if cv is _REL_TAINT:
+                    continue
+                if fallback_needed:
+                    return _REL_FALLBACK
+                if type(cv) is not bool:
+                    return _REL_FALLBACK
+                if cv:
+                    for sub_r in r["asserts"]:
+                        run_assert(inst, sub_r)
+                        if fallback_needed:
+                            return _REL_FALLBACK
+
+    issues = _fast_diags_to_issues(diags)
+    has_err = False
+    warnings: list[dict[str, Any]] = []
+    for iss in issues:
+        if iss["severity"] == "error":
+            has_err = True
+        else:
+            warnings.append(iss)
+    if has_err or root_val is _REL_TAINT:
+        return {"ok": False, "value": None, "issues": issues, "warnings": warnings}
+    return {
+        "ok": True,
+        "value": root_val if need_output else None,
+        "issues": issues,
+        "warnings": warnings,
+    }
+
+
+def _fast_bind_tail_fail(
+    tail: tuple[str | None, str] | None,
+    segs: list[Any],
+    diags: list[dict[str, Any]],
+    msg: str,
+) -> None:
+    if tail is not None:
+        name, txt = tail
+        diags.append(
+            {
+                "severity": "error",
+                "id": name,
+                "message": txt,
+                "segs": segs,
+                "code": "E4001",
+            }
+        )
+    else:
+        diags.append({"severity": "error", "message": msg, "segs": segs, "code": "E4001"})
 
 
 # ---------------- Target-type instantiation (parse_as) ----------------
@@ -3821,7 +6449,9 @@ class CompiledSchema(Generic[T]):
         anon_root_name: str | None = None,
         default_mode: Literal["auto", "core"] = "auto",
         is_pure_structural: bool = False,
-        fast_root_rt: dict[str, Any] | None = None,
+        fast_plan: dict[str, Any] | None = None,
+        fast_jit: tuple[Callable[[Any], bool], Callable[[Any], Any]] | None = None,
+        rel_plan: dict[str, Any] | None = None,
         max_int_bits: int | None = None,
         fail_on_warn: bool = False,
         on_warnings: Callable[[list[dict[str, Any]]], None] | None = None,
@@ -3833,7 +6463,9 @@ class CompiledSchema(Generic[T]):
         self._anon_root_name = anon_root_name
         self._default_mode: Literal["auto", "core"] = default_mode
         self._is_pure_structural = is_pure_structural
-        self._fast_root_rt = fast_root_rt
+        self._fast_plan = fast_plan
+        self._fast_jit = fast_jit
+        self._rel_plan = rel_plan
         self._max_int_bits = max_int_bits
         self._fail_on_warn = fail_on_warn
         self._on_warnings = on_warnings
@@ -3914,7 +6546,9 @@ class CompiledSchema(Generic[T]):
             anon_root_name=self._anon_root_name,
             default_mode=self._default_mode,
             is_pure_structural=self._is_pure_structural,
-            fast_root_rt=self._fast_root_rt,
+            fast_plan=self._fast_plan,
+            fast_jit=self._fast_jit,
+            rel_plan=self._rel_plan,
             max_int_bits=self._max_int_bits,
             fail_on_warn=eff_fail,
             on_warnings=eff_on_warn,
@@ -3935,33 +6569,36 @@ class CompiledSchema(Generic[T]):
         from_json: bool,
         max_int_bits: int | None,
     ) -> dict[str, Any]:
-        assert self._fast_root_rt is not None
+        assert self._fast_plan is not None
         diags: list[dict[str, Any]] = []
-        bound_val: Any = None
-        failed = False
-        try:
-            bound_val = _fast_bind(raw, self._fast_root_rt, ["__value"], diags, from_json=from_json)
-        except _FastTaint:
-            failed = True
-        sorted_diags = sort_diags(diags)
-        issues = [
-            core_diag_to_schema_issue(
-                {
-                    "file": "<schema>",
-                    "code": d.get("code"),
-                    "id": d.get("id"),
-                    "severity": d["severity"],
-                    "message": d["message"],
-                    "path": d["path"],
-                },
-                strip_root="__value",
-            )
-            for d in sorted_diags
-        ]
-        if not failed and not any(it["severity"] == "error" for it in issues):
+        bound_val = _fast_bind(raw, self._fast_plan, [], diags, from_json=from_json)
+        failed = bound_val is _FAST_TAINT
+        if not failed and not diags:
+            if max_int_bits is None:
+                return {
+                    "ok": True,
+                    "value": bound_val,
+                    "issues": [],
+                    "warnings": [],
+                }
+            issues: list[dict[str, Any]] = []
             _check_precision_limits(
                 bound_val, self._schema, self._schemas_by_name, max_int_bits, [], issues
             )
+            if not issues:
+                return {
+                    "ok": True,
+                    "value": bound_val,
+                    "issues": [],
+                    "warnings": [],
+                }
+            return {
+                "ok": False,
+                "value": None,
+                "issues": issues,
+                "warnings": [it for it in issues if it["severity"] != "error"],
+            }
+        issues = _fast_diags_to_issues(diags)
         ok = not failed and not any(it["severity"] == "error" for it in issues)
         warnings = [it for it in issues if it["severity"] != "error"]
         return {
@@ -3982,7 +6619,9 @@ class CompiledSchema(Generic[T]):
         if host_issues:
             issues = list(host_issues)
             return {"ok": False, "value": None, "issues": issues, "warnings": []}
-        ev_res = self._model.evaluate(inputs={"__value": bound_input}, outputs=["__value"])
+        ev_res = self._model.evaluate_value_only(
+            inputs={"__value": bound_input}, outputs=["__value"]
+        )
         issues = [core_diag_to_schema_issue(d, strip_root="__value") for d in ev_res["diagnostics"]]
         warnings = [it for it in issues if it["severity"] != "error"]
         if not ev_res["ok"]:
@@ -4023,9 +6662,7 @@ class CompiledSchema(Generic[T]):
         """Validate and decode an in-memory Python value without raising."""
         eff_bits = max_int_bits if max_int_bits is not None else self._max_int_bits
         eff_mode = self._effective_mode(mode, engine_mode)
-        use_fast = (
-            eff_mode == "auto" and self._is_pure_structural and self._fast_root_rt is not None
-        )
+        use_fast = eff_mode == "auto" and self._is_pure_structural and self._fast_plan is not None
         if use_fast:
             # Convert dataclasses/UNSET/QuantityValue to plain mappings for structural fast bind
             if dataclasses.is_dataclass(value) and not isinstance(value, type):
@@ -4048,7 +6685,32 @@ class CompiledSchema(Generic[T]):
                 return self._run_fast(raw, from_json=False, max_int_bits=eff_bits)
             if isinstance(value, QuantityValue):
                 return self._run_fast(dict(value), from_json=False, max_int_bits=eff_bits)
+            if eff_bits is None and self._fast_jit is not None:
+                jit_out = self._fast_jit[1](value)
+                if jit_out is not _FAST_TAINT:
+                    return {
+                        "ok": True,
+                        "value": jit_out,
+                        "issues": [],
+                        "warnings": [],
+                    }
             return self._run_fast(value, from_json=False, max_int_bits=eff_bits)
+        if (
+            eff_mode == "auto"
+            and eff_bits is None
+            and self._rel_plan is not None
+            and not isinstance(value, QuantityValue)
+            and not (dataclasses.is_dataclass(value) and not isinstance(value, type))
+        ):
+            rel_res = _run_rel_fast(
+                self._rel_plan,
+                value,
+                from_json=False,
+                need_output=True,
+                use_ref_path=True,
+            )
+            if rel_res is not _REL_FALLBACK:
+                return rel_res
         host_issues = []
         cv = _host_to_core_value(
             value,
@@ -4072,10 +6734,9 @@ class CompiledSchema(Generic[T]):
         """Parse RFC 8259 JSON text and validate/materialize it without raising."""
         eff_bits = max_int_bits if max_int_bits is not None else self._max_int_bits
         eff_mode = self._effective_mode(mode, engine_mode)
-        use_fast = (
-            eff_mode == "auto" and self._is_pure_structural and self._fast_root_rt is not None
-        )
-        if use_fast:
+        use_pure = eff_mode == "auto" and self._is_pure_structural and self._fast_plan is not None
+        use_rel = eff_mode == "auto" and eff_bits is None and self._rel_plan is not None
+        if use_pure or use_rel:
             try:
                 parsed = parse_json_lossless(json_text)
             except Exception:
@@ -4087,9 +6748,20 @@ class CompiledSchema(Generic[T]):
                     "decl_path": "$",
                 }
                 return {"ok": False, "value": None, "issues": [issue], "warnings": []}
-            return self._run_fast(
-                _raw_host_from_parsed_json(parsed), from_json=True, max_int_bits=eff_bits
-            )
+            host_raw = _raw_host_from_parsed_json_checked(parsed)
+            if host_raw is not _REL_DUP_KEY:
+                if use_pure:
+                    return self._run_fast(host_raw, from_json=True, max_int_bits=eff_bits)
+                assert self._rel_plan is not None
+                rel_res = _run_rel_fast(
+                    self._rel_plan,
+                    host_raw,
+                    from_json=True,
+                    need_output=True,
+                    use_ref_path=True,
+                )
+                if rel_res is not _REL_FALLBACK:
+                    return rel_res
         return self._run_core(core_input_json(json_text), max_int_bits=eff_bits)
 
     safeParseJson = safe_parse_json
@@ -4169,13 +6841,95 @@ class CompiledSchema(Generic[T]):
             ]
         )
 
-    def check(self, value: Any, *, mode: Literal["auto", "core"] | None = None) -> bool:
-        """Return ``True`` when ``value`` passes schema validation with zero error diagnostics."""
-        return bool(self.safe_parse(value, mode=mode)["ok"])
+    def check(
+        self,
+        value: Any,
+        *,
+        mode: Literal["auto", "core"] | None = None,
+        engine_mode: Literal["auto", "core"] | None = None,
+        max_int_bits: int | None = None,
+    ) -> bool:
+        """Return ``True`` when ``value`` passes validation with zero blocking diagnostics."""
+        eff_bits = max_int_bits if max_int_bits is not None else self._max_int_bits
+        eff_mode = self._effective_mode(mode, engine_mode)
+        if (
+            eff_mode == "auto"
+            and not isinstance(value, QuantityValue)
+            and not (dataclasses.is_dataclass(value) and not isinstance(value, type))
+        ):
+            if self._is_pure_structural and self._fast_plan is not None:
+                if eff_bits is None and self._fast_jit is not None:
+                    return self._fast_jit[0](value)
+                int_limit = (1 << eff_bits) - 1 if eff_bits is not None else None
+                return _fast_check(value, self._fast_plan, from_json=False, int_limit=int_limit)
+            if eff_bits is None and self._rel_plan is not None:
+                rel_res = _run_rel_fast(
+                    self._rel_plan,
+                    value,
+                    from_json=False,
+                    need_output=False,
+                    use_ref_path=False,
+                )
+                if rel_res is not _REL_FALLBACK:
+                    return bool(rel_res["ok"] and not (self._fail_on_warn and rel_res["warnings"]))
+        res = self.safe_parse(value, mode=mode, engine_mode=engine_mode, max_int_bits=max_int_bits)
+        return bool(res["ok"] and not (self._fail_on_warn and res["warnings"]))
 
-    def check_json(self, json_text: str, *, mode: Literal["auto", "core"] | None = None) -> bool:
-        """Return ``True`` when ``json_text`` parses and validates with zero error diagnostics."""
-        return bool(self.safe_parse_json(json_text, mode=mode)["ok"])
+    def assert_valid(
+        self,
+        value: Any,
+        *,
+        mode: Literal["auto", "core"] | None = None,
+        engine_mode: Literal["auto", "core"] | None = None,
+        max_int_bits: int | None = None,
+    ) -> None:
+        """Assert ``value`` is valid, raising ``SchemaError`` with structured diagnostics if not."""
+        eff_bits = max_int_bits if max_int_bits is not None else self._max_int_bits
+        eff_mode = self._effective_mode(mode, engine_mode)
+        if (
+            eff_mode == "auto"
+            and not isinstance(value, QuantityValue)
+            and not (dataclasses.is_dataclass(value) and not isinstance(value, type))
+        ):
+            if self._is_pure_structural and self._fast_plan is not None:
+                if eff_bits is None and self._fast_jit is not None:
+                    if self._fast_jit[0](value):
+                        return
+                else:
+                    int_limit = (1 << eff_bits) - 1 if eff_bits is not None else None
+                    if _fast_check(value, self._fast_plan, from_json=False, int_limit=int_limit):
+                        return
+            elif eff_bits is None and self._rel_plan is not None:
+                rel_res = _run_rel_fast(
+                    self._rel_plan,
+                    value,
+                    from_json=False,
+                    need_output=False,
+                    use_ref_path=False,
+                )
+                if rel_res is not _REL_FALLBACK:
+                    if rel_res["ok"] and not (self._fail_on_warn and rel_res["warnings"]):
+                        return
+                    raise SchemaError(rel_res["issues"])
+        res = self.safe_parse(value, mode=mode, engine_mode=engine_mode, max_int_bits=max_int_bits)
+        if not res["ok"] or (self._fail_on_warn and res["warnings"]):
+            raise SchemaError(res["issues"])
+
+    assertValid = assert_valid
+
+    def check_json(
+        self,
+        json_text: str,
+        *,
+        mode: Literal["auto", "core"] | None = None,
+        engine_mode: Literal["auto", "core"] | None = None,
+        max_int_bits: int | None = None,
+    ) -> bool:
+        """Return ``True`` when ``json_text`` parses and validates with no blocking issues."""
+        res = self.safe_parse_json(
+            json_text, mode=mode, engine_mode=engine_mode, max_int_bits=max_int_bits
+        )
+        return bool(res["ok"] and not (self._fail_on_warn and res["warnings"]))
 
     def errors(
         self, value: Any, *, mode: Literal["auto", "core"] | None = None
@@ -4355,6 +7109,13 @@ class _TypeCompilerClass:
         pure = is_pure_structural_envelope(envelope)
         compiled_model: CompiledModel = res["model"]
         fast_root_rt = compiled_model._resolve_input_rt("__value") if pure else None
+        fast_plan = (
+            _compile_fast_plan(fast_root_rt, root_schema, schemas_by_name, {})
+            if fast_root_rt is not None
+            else None
+        )
+        fast_jit = _compile_fast_jit(fast_plan) if fast_plan is not None else None
+        rel_plan = None if pure else _compile_rel_plan(compiled_model, root_schema, schemas_by_name)
         return CompiledSchema(
             root_schema,
             envelope,
@@ -4363,7 +7124,9 @@ class _TypeCompilerClass:
             anon_root_name=anon_root_name,
             default_mode=eff_mode,
             is_pure_structural=pure,
-            fast_root_rt=fast_root_rt,
+            fast_plan=fast_plan,
+            fast_jit=fast_jit,
+            rel_plan=rel_plan,
             max_int_bits=eff_max_bits,
         )
 

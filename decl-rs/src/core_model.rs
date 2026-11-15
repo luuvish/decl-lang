@@ -4010,6 +4010,115 @@ impl std::fmt::Debug for CompiledUnitMeta {
     }
 }
 
+fn engine_value_to_core_value(
+    eng: &Engine,
+    val: &crate::semantics::Value,
+    root_name: &str,
+) -> Result<CoreValue, String> {
+    use crate::semantics::Value;
+    match val {
+        Value::Null => Ok(CoreValue::Null),
+        Value::Bool(b) => Ok(CoreValue::Bool(*b)),
+        Value::Int(Num::Small(n)) => Ok(CoreValue::Int(num_bigint::BigInt::from(*n))),
+        Value::Int(Num::Big(b)) => Ok(CoreValue::Int((**b).clone())),
+        Value::Float(f) => {
+            if !f.is_finite() {
+                Ok(CoreValue::Null)
+            } else {
+                Ok(CoreValue::Float(if *f == 0.0 { 0.0 } else { *f }))
+            }
+        }
+        Value::Str(s) => Ok(CoreValue::Str(s.to_string())),
+        Value::Ref(segs) => Ok(CoreValue::Str(path_str(segs, Some(root_name)))),
+        Value::Arr(arr) => {
+            let arr = arr.borrow();
+            let mut out = Vec::with_capacity(arr.items.len());
+            for item in &arr.items {
+                out.push(engine_value_to_core_value(eng, item, root_name)?);
+            }
+            Ok(CoreValue::Array(out))
+        }
+        Value::Map(map) => {
+            let map = map.borrow();
+            let mut out = Vec::with_capacity(map.entries.len());
+            for (k, mv) in &map.entries {
+                out.push((k.clone(), engine_value_to_core_value(eng, mv, root_name)?));
+            }
+            Ok(CoreValue::Object(out))
+        }
+        Value::Rec(rec) => {
+            let rec_ref = rec.borrow();
+            if rec_ref.slots.iter().any(|(_, s)| {
+                !s.hidden
+                    && !matches!(
+                        s.state,
+                        SlotState::Ok | SlotState::Absent | SlotState::Invalid
+                    )
+            }) {
+                drop(rec_ref);
+                return json_to_core_value(&eng.serialize(val, root_name, false));
+            }
+            let mut out = Vec::with_capacity(rec_ref.slots.len() + rec_ref.extras.len());
+            let mut seen: Vec<&str> =
+                Vec::with_capacity(rec_ref.slots.len() + rec_ref.extras.len());
+            for k in &*rec_ref.entry_order {
+                if let Some(s) = rec_ref.slot(k) {
+                    if !s.hidden
+                        && s.kind != MKind::Der
+                        && matches!(s.state, SlotState::Ok)
+                        && !matches!(s.value, Value::Absent)
+                    {
+                        seen.push(k.as_str());
+                        out.push((
+                            k.clone(),
+                            engine_value_to_core_value(eng, &s.value, root_name)?,
+                        ));
+                    }
+                } else if let Some(ev) = rec_ref.extra(k) {
+                    seen.push(k.as_str());
+                    out.push((k.clone(), engine_value_to_core_value(eng, ev, root_name)?));
+                }
+            }
+            for (k, s) in &rec_ref.slots {
+                if s.hidden
+                    || s.kind == MKind::Der
+                    || !matches!(s.state, SlotState::Ok)
+                    || matches!(s.value, Value::Absent)
+                    || seen.contains(&k.as_ref())
+                {
+                    continue;
+                }
+                seen.push(k.as_ref());
+                out.push((
+                    k.to_string(),
+                    engine_value_to_core_value(eng, &s.value, root_name)?,
+                ));
+            }
+            for (k, ev) in &rec_ref.extras {
+                if !seen.contains(&k.as_str()) {
+                    seen.push(k.as_str());
+                    out.push((k.clone(), engine_value_to_core_value(eng, ev, root_name)?));
+                }
+            }
+            for (k, s) in &rec_ref.slots {
+                if s.hidden
+                    || !matches!(s.state, SlotState::Ok)
+                    || matches!(s.value, Value::Absent)
+                    || seen.contains(&k.as_ref())
+                {
+                    continue;
+                }
+                out.push((
+                    k.to_string(),
+                    engine_value_to_core_value(eng, &s.value, root_name)?,
+                ));
+            }
+            Ok(CoreValue::Object(out))
+        }
+        _ => json_to_core_value(&eng.serialize(val, root_name, false)),
+    }
+}
+
 impl CompiledModel {
     /// Return static diagnostics produced during linking and semantic checking.
     pub fn check(&self) -> Vec<CoreDiagnostic> {
@@ -4204,6 +4313,15 @@ impl CompiledModel {
 
     /// Evaluate requested or exported entry outputs, returning canonical JSON and lossless [`CoreValue`]s.
     pub fn evaluate(&self, options: &EvaluateOptions) -> EvaluateResult {
+        self.evaluate_with_mode(options, true)
+    }
+
+    /// Evaluate requested or exported entry outputs directly to [`CoreValue`]s without JSON serialization.
+    pub fn evaluate_value_only(&self, options: &EvaluateOptions) -> EvaluateResult {
+        self.evaluate_with_mode(options, false)
+    }
+
+    fn evaluate_with_mode(&self, options: &EvaluateOptions, include_json: bool) -> EvaluateResult {
         let (entry_opt, eng_opt, diagnostics) = self.run_with_inputs(&options.inputs, false, false);
         let has_err = diagnostics.iter().any(|d| d.severity == IrSeverity::Error);
         let (Some(entry), Some(eng)) = (entry_opt, eng_opt) else {
@@ -4258,30 +4376,57 @@ impl CompiledModel {
                     portable: self.portable,
                 };
             };
-            let json_text = eng.serialize(&val, &name, false);
-            match json_to_core_value(&json_text) {
-                Ok(cv) => {
-                    outputs_json.insert(name.clone(), json_text);
-                    outputs_value.insert(name, cv);
+            if include_json {
+                let json_text = eng.serialize(&val, &name, false);
+                match json_to_core_value(&json_text) {
+                    Ok(cv) => {
+                        outputs_json.insert(name.clone(), json_text);
+                        outputs_value.insert(name, cv);
+                    }
+                    Err(err) => {
+                        let mut err_diags = diagnostics;
+                        err_diags.push(make_core_diagnostic(
+                            &self.entry_file,
+                            IrSeverity::Error,
+                            format!("failed to decode serialized output: {err}"),
+                            name,
+                            Some("E5001"),
+                            None,
+                            None,
+                        ));
+                        return EvaluateResult {
+                            ok: false,
+                            outputs_json: IndexMap::new(),
+                            outputs_value: IndexMap::new(),
+                            diagnostics: err_diags,
+                            portable: self.portable,
+                        };
+                    }
                 }
-                Err(err) => {
-                    let mut err_diags = diagnostics;
-                    err_diags.push(make_core_diagnostic(
-                        &self.entry_file,
-                        IrSeverity::Error,
-                        format!("failed to decode serialized output: {err}"),
-                        name,
-                        Some("E5001"),
-                        None,
-                        None,
-                    ));
-                    return EvaluateResult {
-                        ok: false,
-                        outputs_json: IndexMap::new(),
-                        outputs_value: IndexMap::new(),
-                        diagnostics: err_diags,
-                        portable: self.portable,
-                    };
+            } else {
+                match engine_value_to_core_value(&eng, &val, &name) {
+                    Ok(cv) => {
+                        outputs_value.insert(name, cv);
+                    }
+                    Err(err) => {
+                        let mut err_diags = diagnostics;
+                        err_diags.push(make_core_diagnostic(
+                            &self.entry_file,
+                            IrSeverity::Error,
+                            format!("failed to decode serialized output: {err}"),
+                            name,
+                            Some("E5001"),
+                            None,
+                            None,
+                        ));
+                        return EvaluateResult {
+                            ok: false,
+                            outputs_json: IndexMap::new(),
+                            outputs_value: IndexMap::new(),
+                            diagnostics: err_diags,
+                            portable: self.portable,
+                        };
+                    }
                 }
             }
         }

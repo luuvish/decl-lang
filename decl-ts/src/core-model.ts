@@ -38,8 +38,10 @@ import { linkModules, runUniverse } from './module.ts';
 import type { Module, ModuleUnit } from './module.ts';
 import { Programs } from './qengine/programs.ts';
 import {
+  ABSENT,
   isArr,
   isMap,
+  isRec,
   isRef,
   parsePath,
   pathStr,
@@ -47,7 +49,7 @@ import {
   segText,
   sortDiags,
 } from './semantics.ts';
-import type { Diag, RecInst, Seg } from './semantics.ts';
+import type { Diag, RecInst, Seg, Value } from './semantics.ts';
 
 // ---------------- lossless values and inputs ----------------
 
@@ -2265,6 +2267,74 @@ function buildRuntimeDependencyTrace<Out = unknown>(
   };
 }
 
+function runtimeValueToCoreValue(eng: any, v: Value, rootName: string): CoreValue {
+  if (v === null) return cv.null();
+  if (typeof v === 'boolean') return cv.bool(v);
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) return cv.null();
+    return cv.float(v === 0 ? 0 : v);
+  }
+  if (typeof v === 'bigint') return cv.int(v);
+  if (typeof v === 'string') return cv.str(v);
+  if (isRef(v)) return cv.str(pathStr(v.segs, rootName));
+  if (isArr(v)) {
+    const out: CoreValue[] = new Array(v.items.length);
+    for (let i = 0; i < v.items.length; i += 1) {
+      out[i] = runtimeValueToCoreValue(eng, v.items[i], rootName);
+    }
+    return cv.arr(out);
+  }
+  if (isMap(v)) {
+    const entries: [string, CoreValue][] = [];
+    for (const [k, mv] of v.entries) {
+      entries.push([k, runtimeValueToCoreValue(eng, mv, rootName)]);
+    }
+    return cv.obj(entries);
+  }
+  if (isRec(v)) {
+    for (const s of v.slots.values()) {
+      if (!s.hidden && s.state !== 'ok' && s.state !== 'absent' && s.state !== 'invalid') {
+        return jsonToCoreValue(eng.serialize(v, rootName) as string);
+      }
+    }
+    const entries: [string, CoreValue][] = [];
+    const seen = new Set<string>();
+    for (const k of v.entryOrder) {
+      const s = v.slots.get(k);
+      if (s !== undefined) {
+        if (!s.hidden && s.kind !== 'der' && s.state === 'ok' && s.value !== ABSENT) {
+          seen.add(k);
+          entries.push([k, runtimeValueToCoreValue(eng, s.value, rootName)]);
+        }
+      } else if (v.extras.has(k)) {
+        seen.add(k);
+        entries.push([k, runtimeValueToCoreValue(eng, v.extras.get(k), rootName)]);
+      }
+    }
+    for (const [k, s] of v.slots) {
+      if (seen.has(k) || s.hidden || s.kind === 'der' || s.state !== 'ok' || s.value === ABSENT) {
+        continue;
+      }
+      seen.add(k);
+      entries.push([k, runtimeValueToCoreValue(eng, s.value, rootName)]);
+    }
+    for (const [k, ev] of v.extras) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        entries.push([k, runtimeValueToCoreValue(eng, ev, rootName)]);
+      }
+    }
+    for (const [k, s] of v.slots) {
+      if (seen.has(k) || s.hidden || s.state !== 'ok' || s.value === ABSENT) {
+        continue;
+      }
+      entries.push([k, runtimeValueToCoreValue(eng, s.value, rootName)]);
+    }
+    return cv.obj(entries);
+  }
+  return jsonToCoreValue(eng.serialize(v, rootName) as string);
+}
+
 /** Compiled, static-checked Decl universe ready for validation, evaluation, and inspection. */
 export class CompiledModel {
   private readonly entryFile: string;
@@ -2429,6 +2499,24 @@ export class CompiledModel {
 
   /** Evaluate requested or exported entry outputs, returning canonical JSON and lossless `CoreValue`s. */
   evaluate(options?: EvaluateOptions): EvaluateResult {
+    return this.evaluateWithOutputs(options, true);
+  }
+
+  /** Evaluate requested or exported entry outputs directly to `CoreValue`s without JSON serialization round-trip. */
+  evaluateValueOnly(options?: EvaluateOptions): Omit<EvaluateResult, 'outputsJson'> {
+    const res = this.evaluateWithOutputs(options, false);
+    return {
+      ok: res.ok,
+      outputsValue: res.outputsValue,
+      diagnostics: res.diagnostics,
+      portable: res.portable,
+    };
+  }
+
+  private evaluateWithOutputs(
+    options: EvaluateOptions | undefined,
+    includeJson: boolean,
+  ): EvaluateResult {
     const res = this.runWithInputs(options?.inputs);
     const entry = res.entry;
     const eng = res.eng;
@@ -2461,9 +2549,14 @@ export class CompiledModel {
           portable: this.isPortable,
         };
       }
-      const jsonText = eng.serialize(entry.env.roots.get(name), name) as string;
-      outputsJson[name] = jsonText;
-      outputsValue[name] = jsonToCoreValue(jsonText);
+      const rootVal = entry.env.roots.get(name);
+      if (includeJson) {
+        const jsonText = eng.serialize(rootVal, name) as string;
+        outputsJson[name] = jsonText;
+        outputsValue[name] = jsonToCoreValue(jsonText);
+      } else {
+        outputsValue[name] = runtimeValueToCoreValue(eng, rootVal, name);
+      }
     }
     return {
       ok: true,

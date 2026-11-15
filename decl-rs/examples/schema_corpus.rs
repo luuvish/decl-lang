@@ -1992,6 +1992,264 @@ fn run_dependency_graphs(name: &str) -> JVal {
     ])
 }
 
+// ---------------- Corpus Case 9: moltar_modes ----------------
+
+fn build_moltar_fixture(open: bool) -> CompiledSchema {
+    let schema = Type::object(
+        IndexMap::from([
+            ("number".into(), Type::number(NumberOptions::default())),
+            ("negNumber".into(), Type::number(NumberOptions::default())),
+            ("maxNumber".into(), Type::number(NumberOptions::default())),
+            ("string".into(), Type::string(StringOptions::default())),
+            ("longString".into(), Type::string(StringOptions::default())),
+            ("boolean".into(), Type::boolean(BaseOptions::default())),
+            (
+                "deeplyNested".into(),
+                Type::object(
+                    IndexMap::from([
+                        ("foo".into(), Type::string(StringOptions::default())),
+                        ("num".into(), Type::number(NumberOptions::default())),
+                        ("bool".into(), Type::boolean(BaseOptions::default())),
+                    ]),
+                    ObjectOptions {
+                        name: Some("DeeplyNested".into()),
+                        additional_properties: open,
+                        ..Default::default()
+                    },
+                ),
+            ),
+        ]),
+        ObjectOptions {
+            name: Some("Fixture".into()),
+            additional_properties: open,
+            ..Default::default()
+        },
+    );
+    TypeCompiler::compile(&schema, None).unwrap()
+}
+
+fn capture_assert_issues(res: Result<(), SchemaError>) -> Vec<JVal> {
+    match res {
+        Ok(()) => Vec::new(),
+        Err(err) => err.issues.iter().map(JVal::issue).collect(),
+    }
+}
+
+fn cv_get_prop<'a>(cv: &'a CoreValue, key: &str) -> Option<&'a CoreValue> {
+    match cv {
+        CoreValue::Object(entries) => entries.iter().rfind(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn run_moltar_modes(name: &str) -> JVal {
+    let loose = build_moltar_fixture(true);
+    let strict = build_moltar_fixture(false);
+
+    let valid_exact = CoreValue::Object(vec![
+        ("number".into(), CoreValue::Float(1.25)),
+        ("negNumber".into(), CoreValue::Float(-3.5)),
+        ("maxNumber".into(), CoreValue::Float(99.75)),
+        ("string".into(), CoreValue::Str("alpha".into())),
+        ("longString".into(), CoreValue::Str("omega-long".into())),
+        ("boolean".into(), CoreValue::Bool(true)),
+        (
+            "deeplyNested".into(),
+            CoreValue::Object(vec![
+                ("foo".into(), CoreValue::Str("bar".into())),
+                ("num".into(), CoreValue::Float(0.5)),
+                ("bool".into(), CoreValue::Bool(false)),
+            ]),
+        ),
+    ]);
+    let valid_extra = CoreValue::Object(vec![
+        ("number".into(), CoreValue::Float(1.25)),
+        ("negNumber".into(), CoreValue::Float(-3.5)),
+        ("maxNumber".into(), CoreValue::Float(99.75)),
+        ("string".into(), CoreValue::Str("alpha".into())),
+        ("longString".into(), CoreValue::Str("omega-long".into())),
+        ("boolean".into(), CoreValue::Bool(true)),
+        (
+            "deeplyNested".into(),
+            CoreValue::Object(vec![
+                ("foo".into(), CoreValue::Str("bar".into())),
+                ("num".into(), CoreValue::Float(0.5)),
+                ("bool".into(), CoreValue::Bool(false)),
+                ("extraNested".into(), CoreValue::Int(BigInt::from(42))),
+            ]),
+        ),
+        ("extraRoot".into(), CoreValue::Str("keep".into())),
+    ]);
+    let invalid_wrong_type = CoreValue::Object(vec![
+        ("number".into(), CoreValue::Float(1.25)),
+        ("negNumber".into(), CoreValue::Float(-3.5)),
+        ("maxNumber".into(), CoreValue::Float(99.75)),
+        ("string".into(), CoreValue::Str("alpha".into())),
+        ("longString".into(), CoreValue::Str("omega-long".into())),
+        ("boolean".into(), CoreValue::Bool(true)),
+        (
+            "deeplyNested".into(),
+            CoreValue::Object(vec![
+                ("foo".into(), CoreValue::Str("bar".into())),
+                ("num".into(), CoreValue::Str("not-a-number".into())),
+                ("bool".into(), CoreValue::Bool(false)),
+            ]),
+        ),
+    ]);
+    let invalid_missing_nested = CoreValue::Object(vec![
+        ("number".into(), CoreValue::Float(1.25)),
+        ("negNumber".into(), CoreValue::Float(-3.5)),
+        ("maxNumber".into(), CoreValue::Float(99.75)),
+        ("string".into(), CoreValue::Str("alpha".into())),
+        ("longString".into(), CoreValue::Str("omega-long".into())),
+        ("boolean".into(), CoreValue::Bool(true)),
+        (
+            "deeplyNested".into(),
+            CoreValue::Object(vec![
+                ("foo".into(), CoreValue::Str("bar".into())),
+                ("num".into(), CoreValue::Float(0.5)),
+            ]),
+        ),
+    ]);
+
+    let loose_extra_res = loose.safe_parse(valid_extra.clone(), None);
+    let loose_extra_root = loose_extra_res
+        .value
+        .as_ref()
+        .and_then(|v| cv_get_prop(v, "extraRoot"))
+        .map(JVal::from_core)
+        .unwrap_or(JVal::Null);
+    let loose_extra_nested = loose_extra_res
+        .value
+        .as_ref()
+        .and_then(|v| cv_get_prop(v, "deeplyNested"))
+        .and_then(|dn| cv_get_prop(dn, "extraNested"))
+        .map(JVal::from_core)
+        .unwrap_or(JVal::Null);
+
+    let sg = build_service_graph_schema();
+    let sg_valid = sg_root(
+        vec![
+            ("api", sg_service("api.local", 8443, Some(true), vec![])),
+            ("db", sg_service("db.local", 5432, None, vec![])),
+        ],
+        vec![
+            sg_link("$.services[\"api\"]", "$.services[\"db\"]"),
+            sg_link("$.services[\"db\"]", "$.services[\"api\"]"),
+        ],
+    );
+    let sg_warn = sg_root(
+        vec![
+            ("api", sg_service("api.local", 8080, None, vec![])),
+            ("db", sg_service("db.local", 5432, None, vec![])),
+        ],
+        vec![sg_link("$.services[\"api\"]", "$.services[\"db\"]")],
+    );
+    let sg_err = sg_root(
+        vec![("api", sg_service("api.local", 8080, None, vec![]))],
+        vec![sg_link("$.services[\"api\"]", "$.services[\"missing\"]")],
+    );
+    let sg_fail_warn = sg.with_standard_options(StandardOptions { fail_on_warn: true });
+    let core_opts = ParseOptions {
+        engine_mode: Some(EngineMode::Core),
+    };
+
+    JVal::Obj(vec![
+        ("name".into(), JVal::Str(name.into())),
+        ("loose_is_pure".into(), JVal::Bool(loose.is_pure_structural)),
+        (
+            "strict_is_pure".into(),
+            JVal::Bool(strict.is_pure_structural),
+        ),
+        (
+            "loose_check_exact".into(),
+            JVal::Bool(loose.check_ref(&valid_exact, None)),
+        ),
+        (
+            "loose_check_extra".into(),
+            JVal::Bool(loose.check_ref(&valid_extra, None)),
+        ),
+        (
+            "loose_parse_extra_ok".into(),
+            JVal::Bool(loose_extra_res.ok),
+        ),
+        ("loose_extra_root".into(), loose_extra_root),
+        ("loose_extra_nested".into(), loose_extra_nested),
+        (
+            "loose_assert_extra_ok".into(),
+            JVal::Bool(loose.assert_valid(valid_extra.clone(), None).is_ok()),
+        ),
+        (
+            "strict_check_exact".into(),
+            JVal::Bool(strict.check_ref(&valid_exact, None)),
+        ),
+        (
+            "strict_check_extra".into(),
+            JVal::Bool(strict.check_ref(&valid_extra, None)),
+        ),
+        (
+            "strict_check_wrong_type".into(),
+            JVal::Bool(strict.check_ref(&invalid_wrong_type, None)),
+        ),
+        (
+            "strict_check_missing".into(),
+            JVal::Bool(strict.check_ref(&invalid_missing_nested, None)),
+        ),
+        (
+            "strict_assert_exact_ok".into(),
+            JVal::Bool(strict.assert_valid(valid_exact.clone(), None).is_ok()),
+        ),
+        (
+            "strict_assert_extra_issues".into(),
+            JVal::Arr(capture_assert_issues(
+                strict.assert_valid(valid_extra, None),
+            )),
+        ),
+        (
+            "strict_assert_wrong_type_issues".into(),
+            JVal::Arr(capture_assert_issues(
+                strict.assert_valid(invalid_wrong_type.clone(), None),
+            )),
+        ),
+        (
+            "strict_assert_missing_issues".into(),
+            JVal::Arr(capture_assert_issues(
+                strict.assert_valid(invalid_missing_nested, None),
+            )),
+        ),
+        (
+            "strict_core_check_exact".into(),
+            JVal::Bool(strict.check_ref(&valid_exact, Some(&core_opts))),
+        ),
+        (
+            "strict_core_check_wrong_type".into(),
+            JVal::Bool(strict.check_ref(&invalid_wrong_type, Some(&core_opts))),
+        ),
+        (
+            "sg_check_valid".into(),
+            JVal::Bool(sg.check_ref(&sg_valid, None)),
+        ),
+        (
+            "sg_check_warn_default".into(),
+            JVal::Bool(sg.check_ref(&sg_warn, None)),
+        ),
+        (
+            "sg_check_warn_fail".into(),
+            JVal::Bool(sg_fail_warn.check_ref(&sg_warn, None)),
+        ),
+        (
+            "sg_assert_warn_fail_issues".into(),
+            JVal::Arr(capture_assert_issues(
+                sg_fail_warn.assert_valid(sg_warn, None),
+            )),
+        ),
+        (
+            "sg_check_error".into(),
+            JVal::Bool(sg.check_ref(&sg_err, None)),
+        ),
+    ])
+}
+
 /// Execute every case in `tests/schema/cases.json` from the repository root and
 /// return the serialized JSON array matching `tests/schema/expected.json`.
 pub fn run() -> String {
@@ -2017,6 +2275,7 @@ pub fn run() -> String {
                 "json_schema_interop" => run_json_schema_roundtrip_and_losses(name),
                 "json_schema_foreign_import" => run_json_schema_foreign_import(name),
                 "dependency_graphs" => run_dependency_graphs(name),
+                "moltar_modes" => run_moltar_modes(name),
                 other => panic!("unknown schema corpus op: {other} ({name})"),
             }
         })

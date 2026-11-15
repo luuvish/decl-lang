@@ -21,7 +21,7 @@ build, test or release.
 | [Rust runtime representation](#rust-runtime-representation) | What Rust code that embeds the low-level modules can and cannot rely on |
 | [Runtime diagnostics](#runtime-diagnostics) | The opt-in Cargo feature the record's attributions were taken with, field by field |
 | [History through 2026-09-10](#history-through-2026-09-10) | The optimizations from v0.3.0 to the query engine's completion, with their measurements |
-| [The record](#the-record) | Sections 1 to 49, dated, each with what was measured, under which rule, and where the evidence is |
+| [The record](#the-record) | Sections 1 to 50, dated, each with what was measured, under which rule, and where the evidence is |
 
 ## Where things stand
 
@@ -76,6 +76,8 @@ rule and limits are stated. None is a universal multiplier.
 | One Session edit at 5,000 records, against the previous incremental Session | 39–42% less time in TypeScript, 53–58% in Python, 46% in Rust | [Session measurements](#session-measurements) |
 | The external model at its largest size, one-shot Rust command line under an 11 GiB cap, output 221 MB, typed validation accepted | sampled peak footprint 10.660 GiB, then 9.988 (section 41), 8.790 (section 45) and **8.159 GiB** (section 48); wall 84.20 s, then 80.38, 70.18 and 68.35 s, one observation each, reported and not claimed | sections 41, 45, 48 |
 | The same at the third size, after section 49 | peak footprint about 2,480 MiB, 2.3% to 2.8% below the step before; wall about 13 s, no visible difference | section 49 |
+| Stage 2 schema validators (`validator.json`), 1,000 nested `moltar` items, `auto` fast path vs `core` evaluator; `service_graph` (200 topologies) `CompiledModel` cache reuse | `parse_strict_auto` vs `core`: **106.56×** faster in TypeScript (0.807 vs 85.957 ms), **77.88×** in Python (5.833 vs 454.267 ms), **20.76×** in Rust `CoreValue` (1.094 vs 22.711 ms; `assert_strict` **110.25×** at 0.206 ms / 4.87M items/s); `CompiledModel` reuse **3.07×–4.04×** | [section 50](#50-stage-2-schema-validators-and-cross-library-comparisons-2026-11-15) |
+| External Stage 2 validator campaign (`compare.py` Series A one-shot CLI & Series B warm), `decl-lang` 0.4.7 vs TypeBox, Typia (`ttsc`), Zod, Pydantic v2, Serde | TS Series A wall **64.7–70.1 ms** (beats Zod 1.16–1.30× and TypeBox 1.38–1.50×, within 8–13% of AOT Typia); Python Series A **64.4–72.8 ms** (beats Pydantic 1.48–1.72×); Rust warm `CoreValue` check **5.11M/s** (vs `serde` 4.29M/s) | [section 50](#50-stage-2-schema-validators-and-cross-library-comparisons-2026-11-15) |
 
 Two readings the capacity work settled are worth carrying to any new
 measurement. Peak RSS is neither allocated bytes under compression nor live
@@ -115,8 +117,9 @@ The [development handbook](DEVELOPMENT.md#performance-measurements) states the
 policy and the synthetic driver; the
 [comparison runner](../tests/benchmarks/COMPARE.md) freezes commands and inputs,
 validates every result, alternates process order and keeps failures; the
-[benchmark drivers](../tests/benchmarks/README.md) time Session edits in the
-three implementations. What the record adds:
+[benchmark drivers](../tests/benchmarks/README.md) time Session edits and Stage 2
+schema validation (`validator.json`) in the three implementations. What the record
+adds:
 
 - Separate request latency, cumulative work, a storage census and whole-process
   peak memory, and attribute a change only at the scope actually measured.
@@ -4549,3 +4552,123 @@ Evidence is under
 `../decl-analysis/2026-09-14/value-layout/reverse-index-review/`: the review
 of the premise, and `implementation/` with the ledgers, the command-line runs
 and the gated patch, marked as not evidence.
+
+---
+
+### 50. Stage 2 schema validators and cross-library comparisons (2026-11-15)
+
+Stage 2 introduced the canonical schema builder, compiled structural JIT/plan
+fast paths (`auto` vs `core`), compiled relational graph plans (`CompiledRelPlan`
+/ `compileRelationalFastPlan` / `_compile_rel_plan`), and cached
+`CompiledModel` execution with shared `programsCache` across TypeScript, Python,
+and Rust (`decl-lang` 0.4.7). Both the zero-dependency repository suite
+([validator.json](../tests/benchmarks/validator.json)) and an isolated
+cross-library campaign under `../decl-analysis/stage2-compare/` were measured on
+an Apple M1 Ultra (`arm64`, 128 GiB RAM, macOS 27.2.1 `26B131`) with Node
+`v24.21.0`, Python `3.12.14`, and Rust `1.97.1`.
+
+#### In-repo validator suite (`tests/benchmarks/validator.json`)
+
+Two workloads (`warmups = 2`, `samples = 9`, medians reported) exercise the
+`moltar`-aligned nested configuration with a discriminated union (`N = 100` and
+`N = 1000`) and the cyclic Service Graph (`N = 100` and `N = 1000`, capped at
+200 topologies) checking `ref<T>`, `$referrers` (`W6001`), `When`, and derived
+`url` on every iteration:
+
+| Workload | Mode | `decl-ts` | `decl-py` | `decl-rs` (`CoreValue`) | `decl-rs` (`--features serde`, Value) |
+|---|---|---|---|---|---|
+| `moltar_structural` (N=1000) | `assert_loose` | 0.117 ms (8.58M/s) | 1.233 ms (811k/s) | 0.215 ms (4.66M/s) | 0.202 ms (serde entry: 0.288 ms) |
+| `moltar_structural` (N=1000) | `assert_strict` | 0.152 ms (6.59M/s) | 1.260 ms (794k/s) | 0.206 ms (4.85M/s) | 0.193 ms (serde entry: 0.269 ms) |
+| `moltar_structural` (N=1000) | `parse_open_auto` | 0.208 ms (4.80M/s) | 2.498 ms (400k/s) | 1.134 ms (881k/s) | 1.026 ms (serde entry: 1.577 ms) |
+| `moltar_structural` (N=1000) | `parse_strict_auto` | 0.162 ms (6.17M/s) | 1.664 ms (601k/s) | 1.033 ms (968k/s) | 0.953 ms (serde entry: 1.441 ms) |
+| `moltar_structural` (N=1000) | `parse_strict_core` | 73.369 ms (13.6k/s) | 388.415 ms (2.6k/s) | 17.518 ms (57.1k/s) | 17.304 ms (57.8k/s) |
+| `moltar_structural` (N=1000) | `invalid_strict_auto` | 1.236 ms (809k/s) | 8.205 ms (122k/s) | 1.112 ms (899k/s) | 1.151 ms (serde entry: 1.611 ms) |
+| `service_graph` (200 topologies) | `cached_compile` | 0.887 ms | 8.115 ms | 0.429 ms | 0.448 ms |
+| `service_graph` (200 topologies) | `uncached_compile` | 39.134 ms | 252.886 ms | 46.647 ms | 46.455 ms |
+
+At `N = 1000`, the compiled structural fast path speeds up `parse_strict` by
+**452.9×** in TypeScript (`compileFastJit`), **233.4×** in Python
+(`_compile_fast_jit`), and **16.96×** in Rust (`CoreValue` check `assert_strict`
+reaches **4.85M–5.17M items/s**, **85.0×–89.5×** faster than `parse_strict_core`,
+while direct fast-path error formatting brings `invalid_strict` down to `1.112 ms`
+on `CoreValue` and `1.611 ms` on `serde_json::Value`); reusing a compiled
+Service Graph relational plan reduces execution time by **44.12×** (TS),
+**31.16×** (Python), and **108.73×** (Rust `CoreValue`; **103.69×** `rs_serde`).
+
+#### Isolated external comparison campaign (`../decl-analysis/stage2-compare/`)
+
+All 11 variants (`decl-auto` and `decl-core` in TS/Python/Rust plus
+`@sinclair/typebox@0.34.52`, AOT `typia@15.4.1` compiled with `ttsc` /
+`typescript@7.0.2`, `zod@4.6.7`, `pydantic==2.14.3` with
+`pydantic-core==2.50.4`, and `serde@1.0.229`) passed preflight with **100%
+identical accept/reject verdicts, `W6001` warning counts, and derived `url`
+maps** across 3,000 Workload 1 items and 200 Workload 2 topologies (`75` accepted,
+`125` rejected, `125` warnings). Per Decl Specification §3.10, `open` objects
+validate declared keys and preserve extra properties (`open_strips_extra =
+false`), whereas `moltar`'s `parseSafe` strips unknown properties in all five
+external libraries (`open_strips_extra = true`).
+
+1. **Series A — One-shot process wall time & peak RSS** ([compare.py](../tests/benchmarks/compare.py), `warmups = 1`, `samples = 5`, rotated order):
+   - **TypeScript (`node v24.21.0`)**: `decl-auto` finishes Workload 1 batches in
+     **65.23–69.52 ms** (`57.47–62.80 MiB`), faster than `zod` (`81.44–86.30 ms`,
+     `1.210×–1.248×` wall, `~70–72 MiB`) and `typebox` (`92.36–102.57 ms`,
+     `1.377×–1.521×` wall, `64–71 MiB`), and within `9–14%` of build-time AOT
+     `typia` (`59.30–61.60 ms`, `0.856×–0.911×`). On `w2_service_graph` (200
+     topologies), `decl-auto` drops to **`78.28 ms`** (`64.48 MiB`), ahead of
+     `typebox` (`92.30 ms`, `1.197×`), nearly level with `zod` (`76.40 ms`,
+     `0.962×`), and `1.350×` ahead of `decl-core` (`105.57 ms`), vs AOT `typia`
+     (`59.82 ms`).
+   - **Python (`3.12.14`)**: `decl-auto` completes every benchmark faster than
+     `pydantic` (`106.96–109.94 ms`, `33.66–35.34 MiB`) — both Workload 1
+     (**66.21–72.41 ms**, `1.505×–1.640×` faster, `~30 MiB`) and
+     `w2_service_graph` (**86.62 ms**, `1.233×` faster than `pydantic` `106.96
+     ms`, `29.27 MiB`) — while outperforming `decl-core` (`455.31–473.86 ms`)
+     by `6.406×–6.852×` on Workload 1 parse paths and `1.909×` on `w2`.
+   - **Rust (`1.97.1`)**: `decl-auto` completes valid, invalid, and Service
+     Graph batches in **`8.45–11.41 ms`** (`7.67–9.06 MiB`) vs
+     `#[derive(Deserialize)]` `serde` (`6.70–7.73 ms`, `5.16–6.81 MiB`),
+     closing prior `w1_invalid_strict` (`10.90 ms`) and `w2_service_graph`
+     (`8.90 ms`) gaps within `1.30×–1.40×` of compile-time `serde`.
+
+2. **Series B — Warm in-process median latency** (`warmups = 2`, `samples = 9`):
+   - **TypeScript** (1,000 W1 items): `decl-auto` sustains **`0.128 ms`**
+     (`assert_loose`, **7.83M/s**), **`0.173 ms`** (`assert_strict`,
+     **5.78M/s**), **`0.281 ms`** (`parse_open`, **3.56M/s**), **`0.200 ms`**
+     (`parse_strict`, **4.99M/s**, **375.7×** over `decl-core`'s `75.149 ms`),
+     and `1.482 ms` (`invalid_strict`) via `compileFastJit` (`new Function` with
+     CSP-safe closure fallback) without `ttsc` compiler plugins. `decl-auto`
+     beats `zod` (`0.368–0.745 ms`) on every valid Workload 1 mode
+     (`1.31×–4.48×`) and beats `typebox` on `parse_open` (`9.05×`, `2.543 ms`
+     via `Value.Clean(Value.Clone(...))`) and `invalid_strict` (`2.54×`,
+     `3.767 ms`), sitting within `1.32×–1.45×` of AOT `typia` (`0.152 ms`) and
+     `typebox` (`0.138 ms`) on `parse_strict` (`0.095–0.496 ms` / `0.093–3.767
+     ms`). On W2 (200 topologies), `compileRelationalFastPlan` runs in **`3.914
+     ms`** (**4.83×** faster than `decl-core` `18.913 ms`) vs manual JS loops in
+     `typia` (`0.212 ms`), `typebox` (`0.233 ms`), and `zod` (`0.397 ms`).
+   - **Python** (1,000 W1 items): Pure-Python `decl-auto` (`_compile_fast_jit`)
+     runs in **`1.254–2.664 ms`** on valid W1 batches (**217.8×** over
+     `decl-core` `384.851 ms` on `w1_parse_strict`: `1.767 ms` vs `384.851 ms`) —
+     **outperforming Rust-backed `pydantic-core` (`1.744–3.123 ms`) on all four
+     valid Workload 1 modes (`1.17×–1.55×`)** — while `w1_invalid_strict` takes
+     `8.240 ms` vs `3.173 ms` and `_compile_rel_plan` brings W2 to **`20.551 ms`**
+     (**4.59×** over `decl-core` `94.289 ms`) vs manual `pydantic` `1.112 ms`.
+   - **Rust** (1,000 W1 items): `decl-rs-core` validates `CoreValue` directly in
+     **`0.196 ms`** (`assert_strict`, **5.11M/s**, exceeding `serde` `0.225 ms` /
+     `4.45M/s`) and parses in **`1.158 ms`** (`auto`) vs `23.818 ms` (`core`,
+     `20.57×`); `decl-rs-serde` runs valid W1 in `0.310–1.735 ms` (`parse_strict`
+     `1.485 ms` vs `decl-rs-serde-core` `25.542 ms`, `17.20×`),
+     `w1_invalid_strict` in **`1.375 ms`** (`727k/s`), and W2 in **`1.076 ms`**
+     (`186k/s`, **6.38×** over `decl-rs-serde-core` `6.869 ms`) against `serde`
+     (`0.201–0.289 ms`).
+
+3. **W2 Authoring LOC & Honest Boundaries**: Non-blank/non-comment Workload 2 LOC
+   is **55** in `decl-ts` vs `68` (`zod`), `70` (`typia`: `55` JS + `15` TS
+   interfaces), and `78` (`typebox`); `84` (`decl-py`) vs `66` (`pydantic`);
+   `151` (`decl-rs`) vs `145` (`serde`), with native `decl-ir/v1` portability,
+   `W6001` non-fatal warnings, `When` + derived expressions, and static/runtime
+   dependency tracing absent from the comparison libraries. Remaining throughput
+   gaps relative to hand-written `serde`/AOT `typia` stem from dynamic
+   `serde_json::Map` rebuilding in Rust normalization, fallback diagnostic path
+   construction on TS/Python invalid inputs, and interpreted relational graph
+   passes vs static JS codegen. Full tables, versions, and raw JSON ledgers are
+   stored in `../decl-analysis/stage2-compare/report.md`.

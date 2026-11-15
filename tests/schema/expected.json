@@ -559,5 +559,85 @@
         "$.services[\"api\"].tls"
       ]
     }
+  },
+  {
+    "name": "moltar_modes_check_and_assert",
+    "loose_is_pure": true,
+    "strict_is_pure": true,
+    "loose_check_exact": true,
+    "loose_check_extra": true,
+    "loose_parse_extra_ok": true,
+    "loose_extra_root": "keep",
+    "loose_extra_nested": 42,
+    "loose_assert_extra_ok": true,
+    "strict_check_exact": true,
+    "strict_check_extra": false,
+    "strict_check_wrong_type": false,
+    "strict_check_missing": false,
+    "strict_assert_exact_ok": true,
+    "strict_assert_extra_issues": [
+      {
+        "code": "E4003",
+        "severity": "error",
+        "message": "undeclared member extraNested on closed record DeeplyNested",
+        "path": [
+          "deeplyNested",
+          "extraNested"
+        ],
+        "decl_path": "$.deeplyNested.extraNested"
+      },
+      {
+        "code": "E4003",
+        "severity": "error",
+        "message": "undeclared member extraRoot on closed record Fixture",
+        "path": [
+          "extraRoot"
+        ],
+        "decl_path": "$.extraRoot"
+      }
+    ],
+    "strict_assert_wrong_type_issues": [
+      {
+        "code": "E4001",
+        "severity": "error",
+        "message": "expected float",
+        "path": [
+          "deeplyNested",
+          "num"
+        ],
+        "decl_path": "$.deeplyNested.num"
+      }
+    ],
+    "strict_assert_missing_issues": [
+      {
+        "code": "E4002",
+        "severity": "error",
+        "message": "required member bool missing",
+        "path": [
+          "deeplyNested",
+          "bool"
+        ],
+        "decl_path": "$.deeplyNested.bool"
+      }
+    ],
+    "strict_core_check_exact": true,
+    "strict_core_check_wrong_type": false,
+    "sg_check_valid": true,
+    "sg_check_warn_default": true,
+    "sg_check_warn_fail": false,
+    "sg_assert_warn_fail_issues": [
+      {
+        "code": "W6001",
+        "id": "Service.referenced",
+        "severity": "warn",
+        "message": "service api.local has zero inbound links",
+        "path": [
+          "services",
+          "api"
+        ],
+        "decl_path": "$.services[\"api\"]"
+      }
+    ],
+    "sg_check_error": false
   }
 ]

@@ -1554,7 +1554,9 @@ class Engine:
                 items = raw.items
             else:
                 fail("expected array")
-            if rt.get("lo") is not None and (len(items) < rt["lo"] or len(items) > rt["hi"]):
+            if rt.get("lo") is not None and (
+                len(items) < rt["lo"] or (rt.get("hi") is not None and len(items) > rt["hi"])
+            ):
                 fail(f"array size {len(items)} outside {rt['lo']}..{rt['hi']}")
             arr = ArrV([], path)
             for i, it in enumerate(items):
