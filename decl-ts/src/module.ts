@@ -7,6 +7,7 @@ import { Env, sortDiags } from './semantics.ts';
 import type { Diag } from './semantics.ts';
 import type { Decl, Loc } from './ast.ts';
 import { Engine } from './engine.ts';
+import type { Programs } from './qengine/programs.ts';
 import { qevaluateUniverse, Unsupported } from './qengine/qeval.ts';
 import { strictQEngine, useQEngine } from './pipeline.ts';
 
@@ -269,18 +270,25 @@ function linkUniverse(mods: Module[], entry: Module, report: (c: string, m: stri
   }
 }
 
+export type RunUniverseOptions = {
+  programs?: Programs | null;
+  track?: boolean;
+  tracePerConstraint?: boolean;
+};
+
 // evaluate the whole universe: every module's outputs are roots (§8.8)
 export function runUniverse(
   mods: Module[],
   entry: Module,
   binds: { module?: Module; input: string; raw: any }[] = [],
+  options?: RunUniverseOptions,
 ): { eng: Engine; diags: Diag[] } {
   // the query engine populates entry.env.roots and forces them, so the returned
   // engine serializes exactly as the tree walker's does; bound input documents
   // are bound through the value layer before the outputs that read them
   if (useQEngine()) {
     try {
-      const { report, eng } = qevaluateUniverse(mods, entry, binds, false);
+      const { report, eng } = qevaluateUniverse(mods, entry, binds, false, options);
       entry.env.diagnostics.splice(0, entry.env.diagnostics.length, ...report.diagnostics);
       return { eng, diags: entry.env.diagnostics };
     } catch (e) {
@@ -319,7 +327,16 @@ export function runUniverse(
         eng.bindRoot(o.name, o.expr, m.env.resolve(o.type), sc, true);
       }
   };
-  const eng = Engine.evaluate(entry.env, bind, () => entry.env.roots.values());
+  const eng = Engine.evaluate(
+    entry.env,
+    bind,
+    () => entry.env.roots.values(),
+    Boolean(options?.track),
+    false,
+    null,
+    options?.programs ?? null,
+    Boolean(options?.tracePerConstraint),
+  );
   eng.validateAll('');
   // §6.7: evaluation- and validation-time diagnostics in (path, id) order
   entry.env.diagnostics.splice(

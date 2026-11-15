@@ -1,6 +1,7 @@
 //! Query entry points using shared programs and the value layer's slot graph.
 use crate::ast::{Expr, TypeAst};
-use crate::engine::{Engine, RootSrc};
+use crate::engine::{Engine, EngineEvaluateOptions, RootSrc};
+use crate::qengine::programs::Programs;
 use crate::semantics::*;
 use std::rc::Rc;
 
@@ -20,6 +21,14 @@ pub struct QReport {
 
 type RootSpec = (String, TypeAst, Rc<Expr>, Rc<Env>);
 
+/// Options for query-engine universe evaluation.
+#[derive(Clone, Default)]
+pub(crate) struct QEvalOptions {
+    pub(crate) programs: Option<Rc<Programs>>,
+    pub(crate) track: bool,
+    pub(crate) trace_per_constraint: bool,
+}
+
 /// Evaluate a single module using shared programs and retained reference rounds.
 pub fn qevaluate(env: Rc<Env>) -> Result<QReport, Unsupported> {
     let roots: Vec<RootSpec> = env
@@ -28,7 +37,7 @@ pub fn qevaluate(env: Rc<Env>) -> Result<QReport, Unsupported> {
         .iter()
         .map(|(n, t, e)| (n.clone(), t.clone(), e.clone(), env.clone()))
         .collect();
-    let (report, _eng) = eval_rounds(&env, &roots, &[], &[], true)?;
+    let (report, _eng) = eval_rounds(&env, &roots, &[], &[], true, QEvalOptions::default())?;
     Ok(report)
 }
 
@@ -65,6 +74,22 @@ pub(crate) fn run_universe(
     binds: &[BoundSpec],
     serialize_outputs: bool,
 ) -> Result<(QReport, Rc<Engine>), Unsupported> {
+    run_universe_with_options(
+        mods,
+        entry,
+        binds,
+        serialize_outputs,
+        QEvalOptions::default(),
+    )
+}
+
+pub(crate) fn run_universe_with_options(
+    mods: &[Rc<Env>],
+    entry: &Rc<Env>,
+    binds: &[BoundSpec],
+    serialize_outputs: bool,
+    options: QEvalOptions,
+) -> Result<(QReport, Rc<Engine>), Unsupported> {
     let roots: Vec<RootSpec> = mods
         .iter()
         .flat_map(|m| {
@@ -75,7 +100,7 @@ pub(crate) fn run_universe(
                 .collect::<Vec<_>>()
         })
         .collect();
-    eval_rounds(entry, &roots, binds, mods, serialize_outputs)
+    eval_rounds(entry, &roots, binds, mods, serialize_outputs, options)
 }
 
 /// The rounds driver shared by the single-module and universe entries: bind the
@@ -90,6 +115,7 @@ fn eval_rounds(
     binds: &[BoundSpec],
     hook_mods: &[Rc<Env>],
     serialize_outputs: bool,
+    options: QEvalOptions,
 ) -> Result<(QReport, Rc<Engine>), Unsupported> {
     let bind = |eng: &Rc<Engine>| {
         for m in hook_mods {
@@ -121,7 +147,17 @@ fn eval_rounds(
             );
         }
     };
-    let eng = Engine::evaluate_query(entry, &bind);
+    let eng = Engine::evaluate_with_options(
+        entry,
+        &bind,
+        EngineEvaluateOptions {
+            track: options.track,
+            incremental: true,
+            initial: None,
+            shared_programs: options.programs,
+            trace_per_constraint: options.trace_per_constraint,
+        },
+    );
     eng.validate_all("");
     let diags = sort_diags(entry.diagnostics_vec()); // §6.7
     entry.diag_set(diags.clone());

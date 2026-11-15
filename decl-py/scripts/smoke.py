@@ -75,6 +75,55 @@ print(json.dumps({{'v': v, 'clean': d, 'codes': [x['code'] for x in e], 'f': f}}
     )
     check("decl.format_source canonicalizes", out.get("f") == "const x = 1 + 2\n")
 
+    stage2_prog = """
+import json, sys, decl
+import decl.core, decl.schema, decl.json_schema
+isolated = (
+    "decl.parse" not in sys.modules
+    and "decl._tree_sitter" not in sys.modules
+    and "tree_sitter" not in sys.modules
+)
+Pair = decl.schema.Type.Object(
+    {"x": decl.schema.Type.Integer()},
+    derived={"doubled": (decl.schema.Type.Integer(), decl.schema.F.x * 2)},
+    asserts=[decl.schema.Assert("positive", decl.schema.F.x > 0, "positive value required")],
+    name="Pair",
+)
+c = decl.schema.TypeCompiler.compile(Pair)
+ok = c.safe_parse({"x": 21})
+bad = c.safe_parse({"x": 0})
+deps = c.deps_of("Pair.doubled")
+js = decl.json_schema.to_json_schema(c)
+rt = decl.json_schema.from_json_schema(js["schema"])
+ir_diags = decl.schema.TypeCompiler.validate_ir(rt["model"].envelope)
+print(json.dumps({
+    "isolated": isolated,
+    "ok": ok["ok"],
+    "value": ok.get("value"),
+    "bad": bad["ok"],
+    "deps": deps,
+    "schema_uri": js["schema"].get("$schema"),
+    "has_model": "model" in rt and rt["model"] is not None,
+    "ir_diags": len(ir_diags),
+}))
+"""
+    r = sh(str(py), "-c", stage2_prog)
+    s2 = json.loads(r.stdout.strip() or "{}") if r.returncode == 0 else {}
+    check("stage2 imports without parser/_tree_sitter", s2.get("isolated") is True, r.stderr[-300:])
+    check(
+        "decl.schema compiles and evaluates",
+        s2.get("ok") is True
+        and s2.get("value") == {"x": 21, "doubled": 42}
+        and s2.get("bad") is False,
+        str(s2),
+    )
+    check("decl.schema exposes dependencies", s2.get("deps") == ["Pair.x"], str(s2.get("deps")))
+    check(
+        "decl.json_schema roundtrips",
+        s2.get("has_model") is True and s2.get("ir_diags") == 0 and bool(s2.get("schema_uri")),
+        str(s2),
+    )
+
     # the version every manifest carries (make version), not a literal to forget at a release
     manifest = (HERE / "pyproject.toml").read_text()
     version = re.search(r'^version = "([^"]+)"', manifest, re.M).group(1)  # type: ignore[union-attr]

@@ -23,6 +23,8 @@ export { format, initFormatter } from './fmt.ts';
 /** Values and environments: `Env` loads declarations and resolves types; `readJson` reads a document (§10.2); the `is*` guards tell a value's kind. */
 export { Env, readJson, isArr, isMap, isRec, isRef, isQ, parsePath, segText } from './semantics.ts';
 export type { Diag, RT, Seg } from './semantics.ts';
+import type { Expr as AstExpr } from './ast.ts';
+import { Expr as schemaExpr } from './schema.ts';
 /** The evaluator (§9): binds, forces lazily with dependency tracking, validates, serializes. */
 export { Engine } from './engine.ts';
 /** The subsumption judgment ⊑ (§3.17) and structural emptiness (§3.19). */
@@ -64,3 +66,9 @@ export type { Io as LanguageServerIo } from './lsp-core.ts';
 export * from './ir.ts';
 /** Programmatic model builders, lossless `CoreValue` / `CoreInput`, compilation, validation, evaluation, and inspection. */
 export * from './core-model.ts';
+/** Canonical syntax-free schema & validator frontend (`Type.*`, `TypeCompiler`, symbolic `Expr`, Standard Schema v1). */
+export * from './schema.ts';
+export type Expr = AstExpr;
+export const Expr = schemaExpr;
+/** Loss-aware Draft 2020-12 JSON Schema bidirectional converter (`toJsonSchema`, `fromJsonSchema`, `exportHybridBundle`). */
+export * from './json-schema.ts';

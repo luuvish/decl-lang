@@ -41,6 +41,17 @@ export type Scope = {
   rootName: string;
   menv?: Env;
 };
+
+/** Per-constraint execution trace recorded when `tracePerConstraint` is enabled. */
+export type ConstraintTraceEntry = {
+  id: string;
+  instance: string;
+  type?: string;
+  name: string;
+  severity: 'error' | 'warn' | 'info';
+  status: 'passed' | 'failed' | 'skipped';
+  reads: string[];
+};
 /** the values `std.array.sort` orders: one primitive kind per call (§13.2) */
 function isOrderable(x: any): boolean {
   return typeof x === 'bigint' || typeof x === 'number' || typeof x === 'string';
@@ -143,6 +154,9 @@ export class Engine {
   // Sessions and retained reference rounds enable dependency recording.
   // Ordinary one-shot work avoids the per-slot graph allocation (F21).
   track = false;
+  tracePerConstraint = false;
+  constraintTrace: ConstraintTraceEntry[] = [];
+  private whenSeq = 0;
   programs: Programs | null = null;
   revisions: Revisions | null = null;
   edits: Edits | null = null;
@@ -1169,7 +1183,7 @@ export class Engine {
   referrers(typeName: string, member: string, sc: Scope): any {
     if (this.phase < 2) throw new DeferSig(); // universe not fully materialized yet
     this.record(
-      this.roundCache
+      this.roundCache || this.tracePerConstraint
         ? `edge:${typeName}|${member}|${pathStr(sc.inst!.path)}`
         : `referrers:${typeName}`,
     );
@@ -1303,6 +1317,8 @@ export class Engine {
     track = false,
     incremental = false,
     initial: Engine | null = null,
+    sharedPrograms: Programs | null = null,
+    tracePerConstraint = false,
   ): Engine {
     let prev: Engine | null = null;
     let edges = new Map<string, Edge>();
@@ -1311,7 +1327,7 @@ export class Engine {
     // once, not after the full round budget; §7.6)
     const seen = new Map<string, number>();
     let retained: Engine | null = initial;
-    const programs = initial?.programs ?? (incremental ? new Programs() : null);
+    const programs = initial?.programs ?? sharedPrograms ?? (incremental ? new Programs() : null);
     const types = incremental ? RoundCache.typesOf(env) : new Set<string>();
     incremental &&= types.size > 0;
     let cache = incremental ? new RoundCache(types) : null;
@@ -1322,6 +1338,8 @@ export class Engine {
       eng.roundCache = cache;
       eng.revisions = cache && cache.revisions.revision > 0 ? cache.revisions : null;
       eng.programs = programs;
+      eng.tracePerConstraint = tracePerConstraint;
+      eng.constraintTrace = [];
       // A successful initial phase cannot observe a reference answer: it
       // would defer. Capture dependencies from the settle phase onward. A
       // reused universe can read cached answers even during phase 1.
@@ -1483,6 +1501,8 @@ export class Engine {
           const segs = parsePath(raw, sc.rootName);
           const target = this.resolveCanonical(segs);
           if (target === undefined) return fail(`dangling reference ${raw}`, 'E6002');
+          if (!this.memberOf(target, rt.target, sc))
+            return fail(`reference target ${raw} does not satisfy expected type`);
           return { __ref: true, segs };
         }
         if (isRec(raw) || isArr(raw) || isMap(raw)) return { __ref: true, segs: raw.path };
@@ -2099,6 +2119,10 @@ export class Engine {
     for (const inst of this.env.registry) this.validateInst(inst, rootName);
   }
   validateInst(inst: RecInst, rootName: string) {
+    if (this.tracePerConstraint) {
+      this.runAssertsTraced(inst, inst.rt.asserts, rootName, new Set(), false);
+      return;
+    }
     this.step(`assert:${pathStr(inst.path)}`, () =>
       this.runAsserts(inst, inst.rt.asserts, rootName),
     );
@@ -2114,6 +2138,74 @@ export class Engine {
     }
     return true;
   }
+  private assertSeverity(inst: RecInst, a: any): 'error' | 'warn' | 'info' {
+    if (!a.tail) return 'error';
+    if (a.tail.t === 'inline') return a.tail.severity as 'error' | 'warn' | 'info';
+    const d =
+      ((inst as any).menv as Env | undefined)?.diags.get(a.tail.name) ??
+      this.env.diags.get(a.tail.name);
+    return (d?.severity as 'error' | 'warn' | 'info') ?? 'error';
+  }
+  private reportFailedAssert(inst: RecInst, a: any, sc: Scope, rootName: string) {
+    const id = `${a.origin ?? inst.typeName}.${a.name}`;
+    if (!a.tail) {
+      this.env.report({
+        severity: 'error',
+        id,
+        message: `assert ${a.name} failed`,
+        path: pathStr(inst.path),
+        code: 'E6001',
+      });
+      return;
+    }
+    if (a.tail.t === 'inline') {
+      let msg = '';
+      for (const p of a.tail.template)
+        msg += typeof p === 'string' ? p : this.toStr(this.ev(p, sc));
+      this.env.report({
+        severity: a.tail.severity,
+        id,
+        message: msg,
+        path: pathStr(inst.path),
+        code:
+          a.tail.severity === 'error' ? 'E6001' : a.tail.severity === 'warn' ? 'W6001' : 'I6001',
+      });
+      return;
+    }
+    const d =
+      ((inst as any).menv as Env | undefined)?.diags.get(a.tail.name) ??
+      this.env.diags.get(a.tail.name)!;
+    const args = a.tail.args.map((x: Expr) => this.ev(x, sc));
+    const psc: Scope = {
+      inst: null,
+      locals: new Map(d.params.map((p: any, i: number) => [p.name, args[i]])),
+      rootName,
+      menv: (inst as any).menv,
+    };
+    let msg = '';
+    for (const p of d.template) msg += typeof p === 'string' ? p : this.toStr(this.ev(p, psc));
+    this.env.report({
+      severity: d.severity,
+      id,
+      message: msg,
+      path: pathStr(inst.path),
+      code: d.severity === 'error' ? 'E6001' : d.severity === 'warn' ? 'W6001' : 'I6001',
+    });
+  }
+  private whenInnerAsserts(a: any): any[] {
+    return a.body.map((b: any) =>
+      b.m === 'assert'
+        ? {
+            kind: 'assert',
+            name: b.name,
+            cond: b.cond,
+            tail: b.tail,
+            origin: a.origin,
+            menv: a.menv,
+          }
+        : { kind: 'when', cond: b.cond, body: b.body, origin: a.origin, menv: a.menv },
+    );
+  }
   runAsserts(inst: RecInst, asserts: any[], rootName: string) {
     const sc0: Scope = { inst, locals: new Map(), rootName, menv: (inst as any).menv };
     for (const a of asserts) {
@@ -2126,14 +2218,7 @@ export class Engine {
           if (e instanceof Taint || e instanceof EvalErr) continue;
           throw e;
         }
-        if (cond === true) {
-          const inner = a.body.map((b: any) =>
-            b.m === 'assert'
-              ? { kind: 'assert', name: b.name, cond: b.cond, tail: b.tail, origin: a.origin }
-              : { kind: 'when', cond: b.cond, body: b.body, origin: a.origin },
-          );
-          this.runAsserts(inst, inner, rootName);
-        }
+        if (cond === true) this.runAsserts(inst, this.whenInnerAsserts(a), rootName);
         continue;
       }
       let ok: any;
@@ -2153,50 +2238,95 @@ export class Engine {
         throw e;
       }
       if (ok === true) continue;
-      const id = `${a.origin ?? inst.typeName}.${a.name}`;
-      if (!a.tail) {
-        this.env.report({
-          severity: 'error',
-          id,
-          message: `assert ${a.name} failed`,
-          path: pathStr(inst.path),
-          code: 'E6001',
+      this.reportFailedAssert(inst, a, sc, rootName);
+    }
+  }
+  private runAssertsTraced(
+    inst: RecInst,
+    asserts: any[],
+    rootName: string,
+    guardReads: Set<string>,
+    skipped: boolean,
+  ) {
+    const sc0: Scope = { inst, locals: new Map(), rootName, menv: (inst as any).menv };
+    const instPath = pathStr(inst.path);
+    for (const a of asserts) {
+      const sc: Scope = a.menv ? { ...sc0, menv: a.menv } : sc0;
+      if (a.kind === 'when') {
+        if (skipped) {
+          this.runAssertsTraced(inst, this.whenInnerAsserts(a), rootName, guardReads, true);
+          continue;
+        }
+        const tempKey = `__when__${++this.whenSeq}`;
+        let cond = false;
+        this.step(tempKey, () => {
+          try {
+            cond = this.ev(a.cond, sc) === true;
+          } catch (e) {
+            if (!(e instanceof Taint) && !(e instanceof EvalErr)) throw e;
+            cond = false;
+          }
+        });
+        const nextGuards = new Set(guardReads);
+        for (const r of this.reads.get(tempKey) ?? []) nextGuards.add(r);
+        this.reads.delete(tempKey);
+        this.runAssertsTraced(inst, this.whenInnerAsserts(a), rootName, nextGuards, !cond);
+        continue;
+      }
+      const stepKey = `assert:${instPath}#${a.name}`;
+      const severity = this.assertSeverity(inst, a);
+      if (skipped) {
+        if (this.track) this.reads.set(stepKey, new Set(guardReads));
+        this.constraintTrace.push({
+          id: stepKey,
+          instance: instPath,
+          type: inst.typeName,
+          name: a.name,
+          severity,
+          status: 'skipped',
+          reads: [...guardReads].sort(),
         });
         continue;
       }
-      if (a.tail.t === 'inline') {
-        let msg = '';
-        for (const p of a.tail.template)
-          msg += typeof p === 'string' ? p : this.toStr(this.ev(p, sc));
-        this.env.report({
-          severity: a.tail.severity,
-          id,
-          message: msg,
-          path: pathStr(inst.path),
-          code:
-            a.tail.severity === 'error' ? 'E6001' : a.tail.severity === 'warn' ? 'W6001' : 'I6001',
-        });
-      } else {
-        const d =
-          ((inst as any).menv as Env | undefined)?.diags.get(a.tail.name) ??
-          this.env.diags.get(a.tail.name)!;
-        const args = a.tail.args.map((x: Expr) => this.ev(x, sc));
-        const psc: Scope = {
-          inst: null,
-          locals: new Map(d.params.map((p: any, i: number) => [p.name, args[i]])),
-          rootName,
-          menv: (inst as any).menv,
-        };
-        let msg = '';
-        for (const p of d.template) msg += typeof p === 'string' ? p : this.toStr(this.ev(p, psc));
-        this.env.report({
-          severity: d.severity,
-          id,
-          message: msg,
-          path: pathStr(inst.path),
-          code: d.severity === 'error' ? 'E6001' : 'W6001',
-        });
-      }
+      let status: 'passed' | 'failed' | 'skipped' = 'passed';
+      this.step(stepKey, () => {
+        for (const g of guardReads) this.record(g);
+        let ok: any;
+        try {
+          ok = this.ev(a.cond, sc);
+        } catch (e) {
+          if (e instanceof Taint) {
+            status = 'skipped';
+            return;
+          }
+          if (e instanceof EvalErr) {
+            status = 'failed';
+            this.env.report({
+              severity: 'error',
+              message: `${a.name}: ${e.message}`,
+              path: instPath,
+              code: (e as any).code,
+            });
+            return;
+          }
+          throw e;
+        }
+        if (ok === true) {
+          status = 'passed';
+          return;
+        }
+        status = 'failed';
+        this.reportFailedAssert(inst, a, sc, rootName);
+      });
+      this.constraintTrace.push({
+        id: stepKey,
+        instance: instPath,
+        type: inst.typeName,
+        name: a.name,
+        severity,
+        status,
+        reads: [...(this.reads.get(stepKey) ?? [])].sort(),
+      });
     }
   }
 

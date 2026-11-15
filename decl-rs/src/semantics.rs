@@ -2339,7 +2339,7 @@ impl Env {
     // T (pattern, string literal, union of those) as its regular language,
     // an integer-shaped T (int literal, int range, union) as the decimal
     // representations of its members
-    fn expand_pattern(self: &Rc<Env>, re: &str) -> Result<String, String> {
+    pub(crate) fn expand_pattern(self: &Rc<Env>, re: &str) -> Result<String, String> {
         let hole: &Regex = &PATTERN_HOLE;
         let mut out = String::new();
         let mut last = 0;

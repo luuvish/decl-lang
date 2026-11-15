@@ -14,7 +14,6 @@ from typing import Any, TypeGuard
 from .checker import check_surface
 from .module import load_modules
 from .package import open_package_universe, verify_lock
-from .parse import parse_source
 from .semantics import (
     JObj,
     is_bool,
@@ -2491,6 +2490,8 @@ def serialize_ir(envelope: dict[str, Any]) -> str:
 
 def source_to_ir(source: str, module_id: str = "<source>") -> dict[str, Any]:
     """Parse ``.decl`` source text, run surface checks (``E4052``), and lower to ``IrEnvelope``."""
+    from .parse import parse_source
+
     pr = parse_source(source)
     if pr["errors"]:
         e = pr["errors"][0]

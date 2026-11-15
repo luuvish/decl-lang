@@ -25,6 +25,40 @@ use std::rc::{Rc, Weak};
 /// a record instance, shared: the engine's unit of binding and forcing
 pub type Inst = Rc<RefCell<RecInst>>;
 
+/// Per-constraint execution trace recorded when `trace_per_constraint` is enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstraintTraceEntry {
+    /// Query key (`assert:<instPath>#<name>`).
+    pub id: String,
+    /// Canonical record instance path.
+    pub instance: String,
+    /// Optional record type name of the instance.
+    pub type_name: Option<String>,
+    /// Assertion member name.
+    pub name: String,
+    /// Diagnostic severity (`"error"`, `"warn"`, or `"info"`).
+    pub severity: String,
+    /// Execution status (`"passed"`, `"failed"`, or `"skipped"`).
+    pub status: String,
+    /// Sorted dependency keys read while evaluating the assertion and its `when` guards.
+    pub reads: Vec<String>,
+}
+
+/// Options for [`Engine::evaluate_with_options`].
+#[derive(Clone, Default)]
+pub struct EngineEvaluateOptions {
+    /// Record dependency reads from phase 1 onward.
+    pub track: bool,
+    /// Reuse reference-round snapshots when applicable.
+    pub incremental: bool,
+    /// Prior settled engine reused across Session edits.
+    pub initial: Option<Rc<Engine>>,
+    /// Shared query-engine compiled programs cache reused across runs.
+    pub shared_programs: Option<Rc<Programs>>,
+    /// Collect per-constraint assertion execution traces during validation.
+    pub trace_per_constraint: bool,
+}
+
 #[cfg(test)]
 #[path = "../tests/private/query_record_test.rs"]
 mod query_record_tests;
@@ -292,6 +326,11 @@ pub struct Engine {
     pub(crate) round_resets: RefCell<Vec<Rc<dyn Fn()>>>,
     pub(crate) round_refs: RefCell<FxHashMap<usize, Rc<SegPath>>>,
     pub(crate) inverse_refs: RefCell<FxHashMap<usize, Rc<SegPath>>>,
+    /// Collect per-constraint assertion execution traces during validation.
+    pub trace_per_constraint: Cell<bool>,
+    /// Per-constraint execution traces collected when `trace_per_constraint` is `true`.
+    pub constraint_trace: RefCell<Vec<ConstraintTraceEntry>>,
+    pub(crate) when_seq: Cell<usize>,
     // Must drop after every Engine field and every frozen Engine.
     _lifetime: lifetime::EngineGuard,
 }
@@ -863,6 +902,9 @@ impl Engine {
             round_resets: RefCell::new(Vec::new()),
             round_refs: RefCell::new(FxHashMap::default()),
             inverse_refs: RefCell::new(FxHashMap::default()),
+            trace_per_constraint: Cell::new(false),
+            constraint_trace: RefCell::new(Vec::new()),
+            when_seq: Cell::new(0),
         });
         let w = Rc::downgrade(&eng);
         *env.tagger.borrow_mut() = Some(Rc::new(move || {
@@ -2968,11 +3010,13 @@ impl Engine {
             return err("$referrers outside a record");
         };
         let target = self_inst.borrow().path.clone();
-        self.record(if self.round_cache.borrow().is_some() {
-            format!("edge:{type_name}|{member}|{}", path_str(&target, None))
-        } else {
-            format!("referrers:{type_name}")
-        });
+        self.record(
+            if self.round_cache.borrow().is_some() || self.trace_per_constraint.get() {
+                format!("edge:{type_name}|{member}|{}", path_str(&target, None))
+            } else {
+                format!("referrers:{type_name}")
+            },
+        );
         let key = format!("{type_name}|{member}");
         let inv = {
             let cached = self.ref_index.borrow().get(&key).cloned();
@@ -3220,11 +3264,11 @@ impl Engine {
     /// round, until the queried edges are stable — the settled engine is the
     /// result. A universe still changing after `ROUNDS` rounds is E5009.
     pub fn evaluate(env: &Rc<Env>, bind: &dyn Fn(&Rc<Engine>), track: bool) -> Rc<Engine> {
-        Self::evaluate_rounds(env, bind, track, false, None)
+        Self::evaluate_rounds(env, bind, track, false, None, None, false)
     }
     /// Evaluate with retained member, structure and reference dependencies.
     pub fn evaluate_query(env: &Rc<Env>, bind: &dyn Fn(&Rc<Engine>)) -> Rc<Engine> {
-        Self::evaluate_rounds(env, bind, false, true, None)
+        Self::evaluate_rounds(env, bind, false, true, None, None, false)
     }
     /// Evaluate a Session, reusing its engine after an edited materialization.
     pub fn evaluate_session(
@@ -3232,7 +3276,24 @@ impl Engine {
         bind: &dyn Fn(&Rc<Engine>),
         initial: Option<Rc<Engine>>,
     ) -> Rc<Engine> {
-        Self::evaluate_rounds(env, bind, true, true, initial)
+        Self::evaluate_rounds(env, bind, true, true, initial, None, false)
+    }
+    /// Evaluate with explicit tracking, incremental rounds, shared programs, and
+    /// per-constraint trace options.
+    pub fn evaluate_with_options(
+        env: &Rc<Env>,
+        bind: &dyn Fn(&Rc<Engine>),
+        options: EngineEvaluateOptions,
+    ) -> Rc<Engine> {
+        Self::evaluate_rounds(
+            env,
+            bind,
+            options.track,
+            options.incremental,
+            options.initial,
+            options.shared_programs,
+            options.trace_per_constraint,
+        )
     }
     fn evaluate_rounds(
         env: &Rc<Env>,
@@ -3240,6 +3301,8 @@ impl Engine {
         track: bool,
         incremental: bool,
         initial: Option<Rc<Engine>>,
+        shared_programs: Option<Rc<Programs>>,
+        trace_per_constraint: bool,
     ) -> Rc<Engine> {
         #[cfg(feature = "runtime-diagnostics")]
         let mut timings = crate::evaluation_diagnostics::Span::new("evaluate_setup", 0);
@@ -3255,6 +3318,7 @@ impl Engine {
         let programs = initial
             .as_ref()
             .and_then(|e| e.programs.borrow().clone())
+            .or(shared_programs)
             .or_else(|| incremental.then(|| Rc::new(Programs::default())));
         let query_keys = initial
             .as_ref()
@@ -3284,6 +3348,8 @@ impl Engine {
                 eng
             });
             *eng.programs.borrow_mut() = programs.clone();
+            eng.trace_per_constraint.set(trace_per_constraint);
+            eng.constraint_trace.borrow_mut().clear();
             *eng.round_cache.borrow_mut() = cache.clone();
             *eng.revisions.borrow_mut() = cache
                 .as_ref()
@@ -3558,12 +3624,19 @@ impl Engine {
                 }
                 Err(fail("expected quantity".into(), None))
             }
-            RTk::Ref(_) => match &raw {
+            RTk::Ref(target_rt) => match &raw {
                 Value::Ref(_) => Ok(raw),
                 Value::Str(s) => {
                     let segs = parse_path(s, &sc.root_name)?;
-                    if self.resolve_canonical(&segs)?.is_undef() {
+                    let target = self.resolve_canonical(&segs)?;
+                    if target.is_undef() {
                         return Err(fail(format!("dangling reference {s}"), Some("E6002")));
+                    }
+                    if !self.member_of(&target, target_rt, sc) {
+                        return Err(fail(
+                            format!("reference target {s} does not satisfy expected type"),
+                            None,
+                        ));
                     }
                     Ok(Value::Ref(Rc::new(segs)))
                 }
@@ -4940,6 +5013,10 @@ impl Engine {
             RTk::Rec(r) => r.asserts.borrow().clone(),
             _ => vec![],
         };
+        if self.trace_per_constraint.get() {
+            self.run_asserts_traced(inst, &asserts, root_name, &BTreeSet::new(), false);
+            return;
+        }
         // An empty body cannot read anything or report a diagnostic. Preserve
         // step's graph reset semantics without creating a temporary query or
         // constructing an assertion scope for every assertion-free record.
@@ -4977,6 +5054,141 @@ impl Engine {
         true
     }
 
+    fn when_inner_asserts(a: &AssertItem) -> Vec<AssertItem> {
+        a.body
+            .iter()
+            .filter_map(|b| match b {
+                MemberAst::Assert {
+                    name, cond, tail, ..
+                } => Some(AssertItem {
+                    when: false,
+                    name: name.clone(),
+                    cond: cond.clone(),
+                    tail: tail.clone(),
+                    body: vec![],
+                    origin: a.origin.clone(),
+                    menv: a.menv.clone(),
+                }),
+                MemberAst::When { cond, body, .. } => Some(AssertItem {
+                    when: true,
+                    name: String::new(),
+                    cond: cond.clone(),
+                    tail: None,
+                    body: body.clone(),
+                    origin: a.origin.clone(),
+                    menv: a.menv.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_severity(&self, inst: &Inst, a: &AssertItem) -> String {
+        match &a.tail {
+            None => "error".into(),
+            Some(Tail::Inline { severity, .. }) => severity.clone(),
+            Some(Tail::Ref { name, .. }) => inst
+                .borrow()
+                .menv
+                .as_ref()
+                .and_then(|e| e.diags.borrow().get(name).cloned())
+                .or_else(|| self.env.diags.borrow().get(name).cloned())
+                .map(|d| d.severity.clone())
+                .unwrap_or_else(|| "error".into()),
+        }
+    }
+
+    fn report_failed_assert(
+        &self,
+        inst: &Inst,
+        a: &AssertItem,
+        sc: &Scope,
+        root_name: &str,
+        ipath: &str,
+        type_name: Option<&str>,
+    ) {
+        let id = format!(
+            "{}.{}",
+            a.origin.as_deref().or(type_name).unwrap_or_default(),
+            a.name
+        );
+        match &a.tail {
+            None => self.env.report(Diag {
+                severity: "error".into(),
+                id: Some(id),
+                message: format!("assert {} failed", a.name),
+                path: ipath.to_string(),
+                code: Some("E6001".into()),
+                loc: None,
+                by: None,
+            }),
+            Some(Tail::Inline { severity, template }) => {
+                let msg = self.render_lenient(template, sc);
+                let code = match severity.as_str() {
+                    "error" => "E6001",
+                    "warn" => "W6001",
+                    _ => "I6001",
+                };
+                self.env.report(Diag {
+                    severity: severity.clone(),
+                    id: Some(id),
+                    message: msg,
+                    path: ipath.to_string(),
+                    code: Some(code.into()),
+                    loc: None,
+                    by: None,
+                });
+            }
+            Some(Tail::Ref { name, args }) => {
+                let menv0 = inst.borrow().menv.clone();
+                let d = menv0
+                    .as_ref()
+                    .and_then(|e| e.diags.borrow().get(name).cloned())
+                    .or_else(|| self.env.diags.borrow().get(name).cloned());
+                let Some(d) = d else {
+                    self.env.report(Diag::error(
+                        format!("unknown diagnostic {name}"),
+                        ipath.to_string(),
+                        None,
+                    ));
+                    return;
+                };
+                let argv: Vec<Value> = args
+                    .iter()
+                    .map(|x| self.ev(x, sc).unwrap_or(Value::Absent))
+                    .collect();
+                let mut locals = Locals::new();
+                for (i, p) in d.params.iter().enumerate() {
+                    locals = locals.with(
+                        Rc::from(p.name.as_str()),
+                        argv.get(i).cloned().unwrap_or(Value::Absent),
+                    );
+                }
+                let psc = Scope {
+                    inst: None,
+                    locals,
+                    root_name: Rc::from(root_name),
+                    menv: menv0,
+                };
+                let msg = self.render_lenient(&d.template, &psc);
+                let code = match d.severity.as_str() {
+                    "error" => "E6001",
+                    "warn" => "W6001",
+                    _ => "I6001",
+                };
+                self.env.report(Diag {
+                    severity: d.severity.clone(),
+                    id: Some(id),
+                    message: msg,
+                    path: ipath.to_string(),
+                    code: Some(code.into()),
+                    loc: None,
+                    by: None,
+                });
+            }
+        }
+    }
+
     fn run_asserts(&self, inst: &Inst, asserts: &[AssertItem], root_name: &str) {
         let (menv0, ipath, type_name) = {
             let b = inst.borrow();
@@ -4986,7 +5198,7 @@ impl Engine {
             inst: Some(inst.clone()),
             locals: Locals::new(),
             root_name: Rc::from(root_name),
-            menv: menv0.clone(),
+            menv: menv0,
         };
         for a in asserts {
             let sc = if a.menv.is_some() {
@@ -4999,33 +5211,7 @@ impl Engine {
                     continue;
                 };
                 if matches!(cond, Value::Bool(true)) {
-                    let inner: Vec<AssertItem> = a
-                        .body
-                        .iter()
-                        .filter_map(|b| match b {
-                            MemberAst::Assert {
-                                name, cond, tail, ..
-                            } => Some(AssertItem {
-                                when: false,
-                                name: name.clone(),
-                                cond: cond.clone(),
-                                tail: tail.clone(),
-                                body: vec![],
-                                origin: a.origin.clone(),
-                                menv: a.menv.clone(),
-                            }),
-                            MemberAst::When { cond, body, .. } => Some(AssertItem {
-                                when: true,
-                                name: String::new(),
-                                cond: cond.clone(),
-                                tail: None,
-                                body: body.clone(),
-                                origin: a.origin.clone(),
-                                menv: a.menv.clone(),
-                            }),
-                            _ => None,
-                        })
-                        .collect();
+                    let inner = Self::when_inner_asserts(a);
                     self.run_asserts(inst, &inner, root_name);
                 }
                 continue;
@@ -5049,88 +5235,136 @@ impl Engine {
             if matches!(ok, Value::Bool(true)) {
                 continue;
             }
-            let id = format!(
-                "{}.{}",
-                a.origin
-                    .clone()
-                    .or_else(|| type_name.clone())
-                    .unwrap_or_default(),
-                a.name
-            );
-            match &a.tail {
-                None => self.env.report(Diag {
-                    severity: "error".into(),
-                    id: Some(id),
-                    message: format!("assert {} failed", a.name),
-                    path: ipath.clone(),
-                    code: Some("E6001".into()),
-                    loc: None,
-                    by: None,
-                }),
-                Some(Tail::Inline { severity, template }) => {
-                    let msg = self.render_lenient(template, &sc);
-                    let code = match severity.as_str() {
-                        "error" => "E6001",
-                        "warn" => "W6001",
-                        _ => "I6001",
-                    };
-                    self.env.report(Diag {
-                        severity: severity.clone(),
-                        id: Some(id),
-                        message: msg,
-                        path: ipath.clone(),
-                        code: Some(code.into()),
-                        loc: None,
-                        by: None,
-                    });
+            self.report_failed_assert(inst, a, &sc, root_name, &ipath, type_name.as_deref());
+        }
+    }
+
+    fn run_asserts_traced(
+        &self,
+        inst: &Inst,
+        asserts: &[AssertItem],
+        root_name: &str,
+        guard_reads: &BTreeSet<String>,
+        skipped: bool,
+    ) {
+        let (menv0, ipath, type_name) = {
+            let b = inst.borrow();
+            (b.menv.clone(), path_str(&b.path, None), b.type_name.clone())
+        };
+        let sc0 = Scope {
+            inst: Some(inst.clone()),
+            locals: Locals::new(),
+            root_name: Rc::from(root_name),
+            menv: menv0,
+        };
+        for a in asserts {
+            let sc = if a.menv.is_some() {
+                sc0.with_menv(a.menv.clone())
+            } else {
+                sc0.clone()
+            };
+            if a.when {
+                let inner = Self::when_inner_asserts(a);
+                if skipped {
+                    self.run_asserts_traced(inst, &inner, root_name, guard_reads, true);
+                    continue;
                 }
-                Some(Tail::Ref { name, args }) => {
-                    let d = menv0
-                        .as_ref()
-                        .and_then(|e| e.diags.borrow().get(name).cloned())
-                        .or_else(|| self.env.diags.borrow().get(name).cloned());
-                    let Some(d) = d else {
-                        self.env.report(Diag::error(
-                            format!("unknown diagnostic {name}"),
-                            ipath.clone(),
-                            None,
-                        ));
-                        continue;
-                    };
-                    let argv: Vec<Value> = args
-                        .iter()
-                        .map(|x| self.ev(x, &sc).unwrap_or(Value::Absent))
-                        .collect();
-                    let mut locals = Locals::new();
-                    for (i, p) in d.params.iter().enumerate() {
-                        locals = locals.with(
-                            Rc::from(p.name.as_str()),
-                            argv.get(i).cloned().unwrap_or(Value::Absent),
+                let seq = self.when_seq.get() + 1;
+                self.when_seq.set(seq);
+                let temp_key = format!("__when__{seq}");
+                let mut cond = false;
+                self.step(&temp_key, || match self.ev(&a.cond, &sc) {
+                    Ok(v) => cond = matches!(v, Value::Bool(true)),
+                    Err(Fail::Taint | Fail::Eval(_)) => cond = false,
+                    Err(Fail::Defer) => panic!("unexpected Defer during validate_inst"),
+                });
+                let mut next_guards = guard_reads.clone();
+                if let Some(rs) = self.query_reads(&temp_key) {
+                    for r in rs.iter() {
+                        next_guards.insert(r.to_string());
+                    }
+                }
+                self.remove_query_reads(&temp_key);
+                self.run_asserts_traced(inst, &inner, root_name, &next_guards, !cond);
+                continue;
+            }
+            let step_key = format!("assert:{ipath}#{}", a.name);
+            let severity = self.assert_severity(inst, a);
+            if skipped {
+                if self.track.get() {
+                    let mut rset = ReadSet::default();
+                    for g in guard_reads {
+                        rset.insert(self.query_id(g));
+                    }
+                    self.replace_query_reads(&step_key, rset);
+                }
+                self.constraint_trace
+                    .borrow_mut()
+                    .push(ConstraintTraceEntry {
+                        id: step_key,
+                        instance: ipath.clone(),
+                        type_name: type_name.clone(),
+                        name: a.name.clone(),
+                        severity,
+                        status: "skipped".to_string(),
+                        reads: guard_reads.iter().cloned().collect(),
+                    });
+                continue;
+            }
+            let mut status = "passed";
+            self.step(&step_key, || {
+                for g in guard_reads {
+                    self.record(g.clone());
+                }
+                match self.ev(&a.cond, &sc) {
+                    Ok(Value::Bool(true)) => {
+                        status = "passed";
+                    }
+                    Ok(_) => {
+                        status = "failed";
+                        self.report_failed_assert(
+                            inst,
+                            a,
+                            &sc,
+                            root_name,
+                            &ipath,
+                            type_name.as_deref(),
                         );
                     }
-                    let psc = Scope {
-                        inst: None,
-                        locals,
-                        root_name: Rc::from(root_name),
-                        menv: menv0.clone(),
-                    };
-                    let msg = self.render_lenient(&d.template, &psc);
-                    let code = if d.severity == "error" {
-                        "E6001"
-                    } else {
-                        "W6001"
-                    };
-                    self.env.report(Diag {
-                        severity: d.severity.clone(),
-                        id: Some(id),
-                        message: msg,
-                        path: ipath.clone(),
-                        code: Some(code.into()),
-                        loc: None,
-                        by: None,
-                    });
+                    Err(Fail::Taint) => {
+                        status = "skipped";
+                    }
+                    Err(Fail::Eval(e)) => {
+                        status = "failed";
+                        self.env.report(Diag {
+                            severity: "error".into(),
+                            id: None,
+                            message: format!("{}: {}", a.name, e.msg),
+                            path: ipath.clone(),
+                            code: e.code,
+                            loc: None,
+                            by: None,
+                        });
+                    }
+                    Err(Fail::Defer) => panic!("unexpected Defer during validate_inst"),
                 }
-            }
+            });
+            let mut reads: Vec<String> = self
+                .query_reads(&step_key)
+                .map(|rs| rs.iter().map(ToString::to_string).collect())
+                .unwrap_or_default();
+            reads.sort();
+            self.constraint_trace
+                .borrow_mut()
+                .push(ConstraintTraceEntry {
+                    id: step_key,
+                    instance: ipath.clone(),
+                    type_name: type_name.clone(),
+                    name: a.name.clone(),
+                    severity,
+                    status: status.to_string(),
+                    reads,
+                });
         }
     }
 

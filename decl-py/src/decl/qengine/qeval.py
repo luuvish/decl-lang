@@ -42,6 +42,7 @@ def _eval_rounds(
     binds: list[Any],
     hook_mods: list[Any],
     serialize_outputs: bool = True,
+    programs_override: Any = None,
 ) -> tuple[QReport, Engine]:
     """Bind inputs and outputs through shared programs until references settle."""
 
@@ -70,7 +71,7 @@ def _eval_rounds(
         for name, ty_ast, expr, menv in roots:
             eng.bind_root(name, expr, menv.resolve(ty_ast), Scope(None, {}, name, menv), True)
 
-    eng = Engine.evaluate(entry, bind, incremental=True)
+    eng = Engine.evaluate(entry, bind, incremental=True, programs_override=programs_override)
     eng.validate_all("")
     diags = sort_diags(list(entry.diagnostics))  # §6.7
     entry.diagnostics[:] = diags
@@ -91,7 +92,11 @@ def qevaluate(env: Any) -> QReport:
 
 
 def qevaluate_universe(
-    mods: list[Any], entry: Any, binds: list[Any], serialize_outputs: bool = True
+    mods: list[Any],
+    entry: Any,
+    binds: list[Any],
+    serialize_outputs: bool = True,
+    programs_override: Any = None,
 ) -> tuple[QReport, Engine]:
     """Evaluate a whole multi-module universe (§8.8): every module's outputs are
     roots, each bound in its own module scope into the entry universe; bound
@@ -101,4 +106,4 @@ def qevaluate_universe(
     for m in mods:
         for o in m.outputs:
             roots.append((o["name"], o["type"], o["expr"], m))
-    return _eval_rounds(entry, roots, binds, mods, serialize_outputs)
+    return _eval_rounds(entry, roots, binds, mods, serialize_outputs, programs_override)

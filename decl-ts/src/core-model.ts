@@ -3,6 +3,7 @@
  * portable compiler, evaluator, validator, and structural inspector backed by `decl-ir/v1`.
  */
 import { checkSemanticModule } from './checker.ts';
+import type { ConstraintTraceEntry } from './engine.ts';
 import {
   IR_VERSION,
   canonicalFloat,
@@ -32,10 +33,21 @@ import type {
   IrTemplatePart,
   IrType,
 } from './ir.ts';
+export type { CoreDiagnostic };
 import { linkModules, runUniverse } from './module.ts';
 import type { Module, ModuleUnit } from './module.ts';
-import { readJson, sortDiags } from './semantics.ts';
-import type { Diag } from './semantics.ts';
+import { Programs } from './qengine/programs.ts';
+import {
+  isArr,
+  isMap,
+  isRef,
+  parsePath,
+  pathStr,
+  readJson,
+  segText,
+  sortDiags,
+} from './semantics.ts';
+import type { Diag, RecInst, Seg } from './semantics.ts';
 
 // ---------------- lossless values and inputs ----------------
 
@@ -691,6 +703,114 @@ export type ModelSummary = {
   }[];
 };
 
+/** Unified Stage 2 diagnostic issue returned by schema validators and runtime traces. */
+export type SchemaIssue = {
+  code?: string;
+  id?: string;
+  severity: IrSeverity;
+  message: string;
+  path: (string | number)[];
+  decl_path: string;
+};
+
+/** Edge category in the static schema-level dependency graph. */
+export type DependencyEdgeKind =
+  | 'type'
+  | 'bound'
+  | 'member'
+  | 'ref'
+  | 'referrers'
+  | 'when'
+  | 'diagnostic'
+  | 'context'
+  | 'const'
+  | 'func'
+  | 'root';
+
+export type StaticDependencyNode = {
+  id: string;
+  module: string;
+  kind:
+    | 'type'
+    | 'member'
+    | 'assert'
+    | 'diagnostic'
+    | 'dimension'
+    | 'unit'
+    | 'const'
+    | 'func'
+    | 'input'
+    | 'output';
+  memberKind?: 'required' | 'optional' | 'defaulted' | 'derived' | 'hidden';
+  severity?: IrSeverity;
+};
+
+export type StaticDependencyEdge = {
+  from: string;
+  to: string;
+  via: DependencyEdgeKind;
+};
+
+export type StaticDependencyGraph = {
+  nodes: StaticDependencyNode[];
+  edges: StaticDependencyEdge[];
+  forward: Record<string, string[]>;
+  reverse: Record<string, string[]>;
+  forwardTransitive: Record<string, string[]>;
+  reverseTransitive: Record<string, string[]>;
+};
+
+export type DependencyQueryOptions = {
+  transitive?: boolean;
+};
+
+export type StripRootSpec = {
+  typeName?: string;
+  inputName?: string;
+};
+
+export type RuntimeInstanceNode = {
+  path: string;
+  type?: string;
+  parent: string | null;
+};
+
+export type RuntimeRefEdge = {
+  from: string;
+  member: string;
+  slotPath: string;
+  to: string;
+  targetType?: string;
+};
+
+export type RuntimeConstraintStatus = {
+  id: string;
+  instance: string;
+  type?: string;
+  name: string;
+  severity: IrSeverity;
+  status: 'passed' | 'failed' | 'skipped';
+  reads: string[];
+};
+
+export type RuntimeDependencyTrace<Out = unknown> = {
+  ok: boolean;
+  value?: Out;
+  outputsJson?: Record<string, string>;
+  outputsValue?: Record<string, CoreValue>;
+  issues: SchemaIssue[];
+  instances: RuntimeInstanceNode[];
+  instancesByType: Record<string, string[]>;
+  refs: RuntimeRefEdge[];
+  outboundRefs: Record<string, RuntimeRefEdge[]>;
+  inboundRefs: Record<string, RuntimeRefEdge[]>;
+  constraints: RuntimeConstraintStatus[];
+  forward: Record<string, string[]>;
+  reverse: Record<string, string[]>;
+  forwardTransitive: Record<string, string[]>;
+  reverseTransitive: Record<string, string[]>;
+};
+
 type CompiledUnitMeta = {
   id: string;
   defaultSource: string;
@@ -947,29 +1067,1233 @@ function buildSummary(envelope: IrEnvelope, portable: boolean): ModelSummary {
   };
 }
 
+function cmpLex(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Normalize an engine/diagnostic path string (optionally stripping a standalone `__value` root to `$`). */
+export function normalizeTracePath(rawPath: string, stripRoot?: string): string {
+  if (!rawPath) return '';
+  try {
+    const segs = parsePath(rawPath, '$');
+    if (stripRoot && segs.length > 0 && segText(segs[0]) === stripRoot) {
+      return pathStr(['$', ...segs.slice(1)]);
+    }
+    return pathStr(segs);
+  } catch {
+    return rawPath;
+  }
+}
+
+/** Extract path segments from a raw path string (optionally stripping a standalone `__value` root). */
+export function normalizePathSegments(rawPath: string, stripRoot?: string): (string | number)[] {
+  if (!rawPath) return [];
+  try {
+    const segs = parsePath(rawPath, '$');
+    const tail =
+      (stripRoot && segs.length > 0 && segText(segs[0]) === stripRoot) || rawPath[0] === '$'
+        ? segs.slice(1)
+        : segs;
+    return tail.map((s) => segText(s));
+  } catch {
+    return [rawPath];
+  }
+}
+
+/** Convert a `CoreDiagnostic` into a normalized Stage 2 `SchemaIssue`. */
+export function coreDiagToSchemaIssue(diag: CoreDiagnostic, stripRoot?: string): SchemaIssue {
+  const declPath = normalizeTracePath(diag.path, stripRoot);
+  const issue: SchemaIssue = {
+    ...(diag.code !== undefined ? { code: diag.code } : {}),
+    ...(diag.id !== undefined ? { id: diag.id } : {}),
+    severity: diag.severity,
+    message: diag.message,
+    path: normalizePathSegments(diag.path, stripRoot),
+    decl_path: declPath,
+  };
+  return issue;
+}
+
+type StaticShape =
+  | { k: 'rec'; name: string }
+  | { k: 'ref'; target: StaticShape }
+  | { k: 'arr'; elem: StaticShape }
+  | { k: 'map'; val: StaticShape }
+  | { k: 'union'; arms: StaticShape[] }
+  | { k: 'unknown' };
+
+function elemShapeOf(shape: StaticShape): StaticShape {
+  switch (shape.k) {
+    case 'arr':
+      return shape.elem;
+    case 'map':
+      return shape.val;
+    case 'ref':
+      return elemShapeOf(shape.target);
+    case 'union': {
+      const arms = shape.arms.map(elemShapeOf).filter((s) => s.k !== 'unknown');
+      return arms.length === 1
+        ? arms[0]
+        : arms.length > 1
+          ? { k: 'union', arms }
+          : { k: 'unknown' };
+    }
+    default:
+      return { k: 'unknown' };
+  }
+}
+
+function arrElemShape(shape: StaticShape): StaticShape {
+  if (shape.k === 'arr') return shape.elem;
+  if (shape.k === 'map') return shape.val;
+  if (shape.k === 'ref') return arrElemShape(shape.target);
+  if (shape.k === 'union') {
+    const arms = shape.arms.map(arrElemShape).filter((s) => s.k !== 'unknown');
+    return arms.length === 1 ? arms[0] : arms.length > 1 ? { k: 'union', arms } : { k: 'unknown' };
+  }
+  return { k: 'unknown' };
+}
+
+function computeTransitiveMap(
+  keys: string[],
+  direct: Record<string, string[]>,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const start of keys) {
+    const visited = new Set<string>();
+    const stack = [...(direct[start] ?? [])];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (cur === start || visited.has(cur)) continue;
+      visited.add(cur);
+      for (const next of direct[cur] ?? []) {
+        if (!visited.has(next)) stack.push(next);
+      }
+    }
+    out[start] = [...visited].sort(cmpLex);
+  }
+  return out;
+}
+
+const HIGHER_ORDER_ARRAY_METHODS = new Set([
+  'map',
+  'flatMap',
+  'filter',
+  'all',
+  'any',
+  'sortBy',
+  'countBy',
+  'uniqueBy',
+  'partition',
+  'find',
+  'first',
+  'fold',
+  'reduce',
+]);
+
+function stdCallPath(fn: IrExpr): string[] | null {
+  if (fn.e === 'name' && fn.name === 'std') return ['std'];
+  if (fn.e === 'member' && !fn.safe) {
+    const base = stdCallPath(fn.x);
+    if (base) return [...base, fn.name];
+  }
+  return null;
+}
+
+function buildStaticDependencyGraph(
+  envelope: IrEnvelope,
+  linkedModules: Module[],
+  stripRoot?: StripRootSpec,
+): StaticDependencyGraph {
+  const nodesMap = new Map<string, StaticDependencyNode>();
+  const edgeMap = new Map<string, StaticDependencyEdge>();
+  const addNode = (node: StaticDependencyNode) => {
+    if (!nodesMap.has(node.id)) nodesMap.set(node.id, node);
+  };
+  const addEdge = (from: string, to: string, via: DependencyEdgeKind) => {
+    if (!from || !to || from === to) return;
+    const key = `${from}\0${to}\0${via}`;
+    if (!edgeMap.has(key)) edgeMap.set(key, { from, to, via });
+  };
+
+  const modEnvById = new Map<string, Module>();
+  for (const lm of linkedModules) modEnvById.set(lm.path, lm);
+
+  const diagSev = new Map<string, IrSeverity>();
+  const dimDecls = new Map<string, string>(); // dim name -> mod.id
+  const unitDecls = new Map<string, string>(); // unit name -> mod.id
+  const typeDeclsGlobal = new Map<
+    string,
+    { mod: IrModule; decl: Extract<IrDecl, { d: 'type' }> }
+  >();
+  const funcDeclsGlobal = new Map<string, Extract<IrDecl, { d: 'func' }>>();
+  const constDeclsGlobal = new Map<string, Extract<IrDecl, { d: 'const' }>>();
+  const diagDeclsGlobal = new Map<string, Extract<IrDecl, { d: 'diagnostic' }>>();
+  const singleRoots: string[] = [];
+
+  const renameType = (name: string): string =>
+    stripRoot?.typeName && name === stripRoot.typeName ? '$root' : name;
+  const typeNodeId = (name: string): string => `type:${renameType(name)}`;
+
+  for (const mod of envelope.modules) {
+    for (const decl of mod.declarations) {
+      if (decl.d === 'diagnostic') {
+        diagSev.set(decl.name, decl.severity);
+        diagDeclsGlobal.set(decl.name, decl);
+        addNode({
+          id: `diagnostic:${decl.name}`,
+          module: mod.id,
+          kind: 'diagnostic',
+          severity: decl.severity,
+        });
+      } else if (decl.d === 'dimension') {
+        dimDecls.set(decl.name, mod.id);
+        addNode({ id: `dimension:${decl.name}`, module: mod.id, kind: 'dimension' });
+      } else if (decl.d === 'unit') {
+        unitDecls.set(decl.name, mod.id);
+        addNode({ id: `unit:${decl.name}`, module: mod.id, kind: 'unit' });
+      } else if (decl.d === 'const') {
+        constDeclsGlobal.set(decl.name, decl);
+        addNode({ id: `const:${decl.name}`, module: mod.id, kind: 'const' });
+      } else if (decl.d === 'func') {
+        funcDeclsGlobal.set(decl.name, decl);
+        addNode({ id: `func:${decl.name}`, module: mod.id, kind: 'func' });
+      } else if (decl.d === 'input') {
+        if (!stripRoot?.inputName || decl.name !== stripRoot.inputName) {
+          const id = `input:${decl.name}`;
+          addNode({ id, module: mod.id, kind: 'input' });
+          singleRoots.push(id);
+        }
+      } else if (decl.d === 'output') {
+        const id = `output:${decl.name}`;
+        addNode({ id, module: mod.id, kind: 'output' });
+        singleRoots.push(id);
+      } else if (decl.d === 'type') {
+        typeDeclsGlobal.set(decl.name, { mod, decl });
+        addNode({ id: typeNodeId(decl.name), module: mod.id, kind: 'type' });
+      }
+    }
+  }
+
+  const getRecordMembersOfType = (
+    ty: IrType,
+    visited = new Set<string>(),
+  ): Map<
+    string,
+    IrMember & { m: 'required' | 'optional' | 'defaulted' | 'derived' | 'hidden' }
+  > => {
+    const out = new Map<
+      string,
+      IrMember & { m: 'required' | 'optional' | 'defaulted' | 'derived' | 'hidden' }
+    >();
+    const collectList = (list: IrMember[]) => {
+      for (const mem of list) {
+        if (
+          mem.m === 'required' ||
+          mem.m === 'optional' ||
+          mem.m === 'defaulted' ||
+          mem.m === 'derived' ||
+          mem.m === 'hidden'
+        ) {
+          out.set(mem.name, mem);
+        } else if (mem.m === 'when') {
+          collectList(mem.body);
+        }
+      }
+    };
+    if (ty.k === 'record') {
+      collectList(ty.members);
+    } else if (ty.k === 'named') {
+      if (ty.ext?.k === 'record') {
+        const baseDecl = !visited.has(ty.name) ? typeDeclsGlobal.get(ty.name) : undefined;
+        if (baseDecl) {
+          visited.add(ty.name);
+          for (const [k, v] of getRecordMembersOfType(baseDecl.decl.type, visited)) out.set(k, v);
+        }
+        collectList(ty.ext.members);
+      } else if (!visited.has(ty.name)) {
+        const baseDecl = typeDeclsGlobal.get(ty.name);
+        if (baseDecl) {
+          visited.add(ty.name);
+          return getRecordMembersOfType(baseDecl.decl.type, visited);
+        }
+      }
+    }
+    return out;
+  };
+
+  const shapeOfType = (ty: IrType | undefined, params = new Set<string>()): StaticShape => {
+    if (!ty) return { k: 'unknown' };
+    switch (ty.k) {
+      case 'named': {
+        if (params.has(ty.name)) return { k: 'unknown' };
+        if (ty.name === 'ref' && ty.args.length === 1) {
+          return { k: 'ref', target: shapeOfType(ty.args[0], params) };
+        }
+        if (ty.name === 'quantity') return { k: 'unknown' };
+        if (ty.ext?.k === 'record') return { k: 'rec', name: ty.name };
+        const td = typeDeclsGlobal.get(ty.name);
+        if (!td) return { k: 'unknown' };
+        if (td.decl.type.k === 'record' || (td.decl.type.k === 'named' && td.decl.type.ext)) {
+          return { k: 'rec', name: ty.name };
+        }
+        const nextParams = new Set(params);
+        for (const p of td.decl.params ?? []) nextParams.add(p.name);
+        return shapeOfType(td.decl.type, nextParams);
+      }
+      case 'array':
+        return { k: 'arr', elem: shapeOfType(ty.elem, params) };
+      case 'map':
+        return { k: 'map', val: shapeOfType(ty.val, params) };
+      case 'union': {
+        const arms = ty.arms.map((a) => shapeOfType(a, params)).filter((s) => s.k !== 'unknown');
+        return arms.length === 1
+          ? arms[0]
+          : arms.length > 1
+            ? { k: 'union', arms }
+            : { k: 'unknown' };
+      }
+      case 'isect': {
+        for (const a of ty.arms) {
+          const s = shapeOfType(a, params);
+          if (s.k !== 'unknown') return s;
+        }
+        return { k: 'unknown' };
+      }
+      default:
+        return { k: 'unknown' };
+    }
+  };
+
+  // Pre-build record member maps + parent record map for `$parent` context tracking
+  const recMemberDecls = new Map<
+    string,
+    Map<string, IrMember & { m: 'required' | 'optional' | 'defaulted' | 'derived' | 'hidden' }>
+  >();
+  const parentRecs = new Map<string, Set<string>>();
+  for (const [name, entry] of typeDeclsGlobal) {
+    const membersMap = getRecordMembersOfType(entry.decl.type);
+    if (
+      membersMap.size > 0 ||
+      entry.decl.type.k === 'record' ||
+      (entry.decl.type.k === 'named' && entry.decl.type.ext?.k === 'record')
+    ) {
+      recMemberDecls.set(name, membersMap);
+      for (const mem of membersMap.values()) {
+        if (mem.type) {
+          const s = shapeOfType(mem.type);
+          const registerParent = (sh: StaticShape) => {
+            if (sh.k === 'rec') {
+              (parentRecs.get(sh.name) ?? parentRecs.set(sh.name, new Set()).get(sh.name)!).add(
+                name,
+              );
+            } else if (sh.k === 'arr' || sh.k === 'map') {
+              registerParent(sh.k === 'arr' ? sh.elem : sh.val);
+            } else if (sh.k === 'union') {
+              sh.arms.forEach(registerParent);
+            }
+          };
+          registerParent(s);
+        }
+      }
+    }
+  }
+
+  // Track where a member or type originates for inherited members
+  const memberOwnerType = (recName: string, memberName: string): string => {
+    const td = typeDeclsGlobal.get(recName);
+    if (!td) return renameType(recName);
+    const hasOwn = (list: IrMember[]): boolean =>
+      list.some((mem) =>
+        mem.m === 'when'
+          ? hasOwn(mem.body)
+          : 'name' in mem && (mem as { name: string }).name === memberName,
+      );
+    const ownList =
+      td.decl.type.k === 'record'
+        ? td.decl.type.members
+        : td.decl.type.k === 'named' && td.decl.type.ext?.k === 'record'
+          ? td.decl.type.ext.members
+          : [];
+    if (hasOwn(ownList)) return renameType(recName);
+    if (td.decl.type.k === 'named' && td.decl.type.ext?.k === 'record') {
+      return memberOwnerType(td.decl.type.name, memberName);
+    }
+    return renameType(recName);
+  };
+
+  type ScopeNames = {
+    mod: IrModule;
+    typeParams: Set<string>;
+    recordType?: string;
+    locals: Map<string, StaticShape>;
+  };
+
+  const ensureDimensionNode = (dim: string, fallbackMod: string) => {
+    const id = `dimension:${dim}`;
+    if (!nodesMap.has(id))
+      addNode({ id, module: dimDecls.get(dim) ?? fallbackMod, kind: 'dimension' });
+    return id;
+  };
+  const ensureUnitNode = (unit: string, fallbackMod: string) => {
+    const id = `unit:${unit}`;
+    if (!nodesMap.has(id))
+      addNode({ id, module: unitDecls.get(unit) ?? fallbackMod, kind: 'unit' });
+    return id;
+  };
+
+  const resolveConstBound = (bound: IrBound | undefined, fromId: string, mod: IrModule) => {
+    if (bound?.k === 'const' && constDeclsGlobal.has(bound.name)) {
+      addEdge(fromId, `const:${bound.name}`, 'bound');
+    } else if (bound?.k === 'const' && modEnvById.get(mod.id)?.env.imports.has(bound.name)) {
+      const imp = modEnvById.get(mod.id)!.env.imports.get(bound.name)!;
+      if (constDeclsGlobal.has(imp.name)) addEdge(fromId, `const:${imp.name}`, 'bound');
+    }
+  };
+
+  const memberShapeCache = new Map<string, StaticShape>();
+  const memberShapeVisiting = new Set<string>();
+
+  const walkTypeEdges = (
+    ty: IrType | undefined,
+    fromId: string,
+    sc: ScopeNames,
+    viaKind: DependencyEdgeKind = 'type',
+  ) => {
+    if (!ty) return;
+    switch (ty.k) {
+      case 'range':
+        resolveConstBound(ty.lo, fromId, sc.mod);
+        resolveConstBound(ty.hi, fromId, sc.mod);
+        break;
+      case 'array':
+        resolveConstBound(ty.lo, fromId, sc.mod);
+        resolveConstBound(ty.hi, fromId, sc.mod);
+        walkTypeEdges(ty.elem, fromId, sc, viaKind);
+        break;
+      case 'map':
+        walkTypeEdges(ty.key, fromId, sc, viaKind);
+        walkTypeEdges(ty.val, fromId, sc, viaKind);
+        break;
+      case 'union':
+      case 'isect':
+        for (const a of ty.arms) walkTypeEdges(a, fromId, sc, viaKind);
+        break;
+      case 'func':
+        for (const p of ty.params) walkTypeEdges(p, fromId, sc, viaKind);
+        walkTypeEdges(ty.ret, fromId, sc, viaKind);
+        break;
+      case 'record':
+        for (const mem of ty.members) {
+          if (
+            (mem.m === 'required' ||
+              mem.m === 'optional' ||
+              mem.m === 'defaulted' ||
+              mem.m === 'derived' ||
+              mem.m === 'hidden') &&
+            mem.type
+          ) {
+            walkTypeEdges(mem.type, fromId, sc, viaKind);
+          }
+        }
+        break;
+      case 'named': {
+        if (sc.typeParams.has(ty.name)) break;
+        if (ty.name === 'ref') {
+          for (const a of ty.args) walkTypeEdges(a, fromId, sc, 'ref');
+        } else if (ty.name === 'quantity') {
+          if (ty.args[0]?.k === 'named') {
+            const dimId = ensureDimensionNode(ty.args[0].name, sc.mod.id);
+            addEdge(fromId, dimId, 'bound');
+          }
+        } else {
+          if (typeDeclsGlobal.has(ty.name)) {
+            addEdge(fromId, typeNodeId(ty.name), viaKind);
+          } else {
+            const imp = modEnvById.get(sc.mod.id)?.env.imports.get(ty.name);
+            if (imp && typeDeclsGlobal.has(imp.name))
+              addEdge(fromId, typeNodeId(imp.name), viaKind);
+          }
+          for (const a of ty.args) walkTypeEdges(a, fromId, sc, viaKind);
+        }
+        for (const p of ty.preds ?? []) walkExpr(p, fromId, sc, 'member');
+        if (ty.ext) walkTypeEdges(ty.ext, fromId, sc, viaKind);
+        break;
+      }
+    }
+  };
+
+  const getMemberShape = (recName: string, memName: string, sc: ScopeNames): StaticShape => {
+    const key = `${recName}.${memName}`;
+    const hit = memberShapeCache.get(key);
+    if (hit) return hit;
+    const mem = recMemberDecls.get(recName)?.get(memName);
+    if (!mem) return { k: 'unknown' };
+    if (mem.type) {
+      const sh = shapeOfType(mem.type, sc.typeParams);
+      memberShapeCache.set(key, sh);
+      return sh;
+    }
+    if ((mem.m === 'derived' || mem.m === 'hidden') && !memberShapeVisiting.has(key)) {
+      memberShapeVisiting.add(key);
+      try {
+        const sh = inferExprShapeOnly(mem.expr, { ...sc, recordType: recName, locals: new Map() });
+        memberShapeCache.set(key, sh);
+        return sh;
+      } finally {
+        memberShapeVisiting.delete(key);
+      }
+    }
+    return { k: 'unknown' };
+  };
+
+  const inferExprShapeOnly = (expr: IrExpr, sc: ScopeNames): StaticShape =>
+    walkExpr(expr, '', sc, 'member');
+
+  const emitMemberRead = (
+    fromId: string,
+    targetShape: StaticShape,
+    memberName: string,
+    sc: ScopeNames,
+    throughRef: boolean,
+    memberVia: DependencyEdgeKind,
+  ): StaticShape => {
+    const via: DependencyEdgeKind = memberVia === 'when' ? 'when' : throughRef ? 'ref' : memberVia;
+    switch (targetShape.k) {
+      case 'ref':
+        return emitMemberRead(fromId, targetShape.target, memberName, sc, true, memberVia);
+      case 'rec': {
+        const owner = memberOwnerType(targetShape.name, memberName);
+        if (recMemberDecls.get(targetShape.name)?.has(memberName)) {
+          if (fromId) addEdge(fromId, `${owner}.${memberName}`, via);
+          return getMemberShape(targetShape.name, memberName, sc);
+        }
+        return { k: 'unknown' };
+      }
+      case 'union': {
+        const arms = targetShape.arms
+          .map((a) => emitMemberRead(fromId, a, memberName, sc, throughRef, memberVia))
+          .filter((s) => s.k !== 'unknown');
+        return arms.length === 1
+          ? arms[0]
+          : arms.length > 1
+            ? { k: 'union', arms }
+            : { k: 'unknown' };
+      }
+      default:
+        return { k: 'unknown' };
+    }
+  };
+
+  const walkExpr = (
+    expr: IrExpr,
+    fromId: string,
+    sc: ScopeNames,
+    memberVia: DependencyEdgeKind,
+  ): StaticShape => {
+    switch (expr.e) {
+      case 'lit':
+      case 'pattern':
+        return { k: 'unknown' };
+      case 'quantity': {
+        if (fromId && unitDecls.has(expr.unit))
+          addEdge(fromId, ensureUnitNode(expr.unit, sc.mod.id), 'bound');
+        return { k: 'unknown' };
+      }
+      case 'template': {
+        for (const p of expr.parts) {
+          if (p.k === 'expr') walkExpr(p.expr, fromId, sc, memberVia);
+        }
+        return { k: 'unknown' };
+      }
+      case 'name': {
+        if (expr.name === 'std') return { k: 'unknown' };
+        if (sc.locals.has(expr.name)) return sc.locals.get(expr.name)!;
+        if (sc.recordType && recMemberDecls.get(sc.recordType)?.has(expr.name)) {
+          const owner = memberOwnerType(sc.recordType, expr.name);
+          if (fromId) addEdge(fromId, `${owner}.${expr.name}`, memberVia);
+          return getMemberShape(sc.recordType, expr.name, sc);
+        }
+        const lm = modEnvById.get(sc.mod.id);
+        const targetMod = lm?.env.imports.get(expr.name);
+        const resolvedName = targetMod ? targetMod.name : expr.name;
+        if (constDeclsGlobal.has(resolvedName)) {
+          if (fromId)
+            addEdge(fromId, `const:${resolvedName}`, memberVia === 'when' ? 'when' : 'const');
+          const c = constDeclsGlobal.get(resolvedName)!;
+          return c.type ? shapeOfType(c.type) : { k: 'unknown' };
+        }
+        if (funcDeclsGlobal.has(resolvedName)) {
+          if (fromId)
+            addEdge(fromId, `func:${resolvedName}`, memberVia === 'when' ? 'when' : 'func');
+          const f = funcDeclsGlobal.get(resolvedName)!;
+          return f.ret ? shapeOfType(f.ret) : { k: 'unknown' };
+        }
+        if (
+          lm?.env.inputs.has(resolvedName) ||
+          envelope.modules.some((m) =>
+            m.declarations.some((d) => d.d === 'input' && d.name === resolvedName),
+          )
+        ) {
+          if (fromId && (!stripRoot?.inputName || resolvedName !== stripRoot.inputName)) {
+            addEdge(fromId, `input:${resolvedName}`, memberVia === 'when' ? 'when' : 'root');
+          }
+          for (const m of envelope.modules) {
+            const inp = m.declarations.find((d) => d.d === 'input' && d.name === resolvedName);
+            if (inp && inp.d === 'input') return shapeOfType(inp.type);
+          }
+        }
+        for (const m of envelope.modules) {
+          const outp = m.declarations.find((d) => d.d === 'output' && d.name === resolvedName);
+          if (outp && outp.d === 'output') {
+            if (fromId)
+              addEdge(fromId, `output:${resolvedName}`, memberVia === 'when' ? 'when' : 'root');
+            return shapeOfType(outp.type);
+          }
+        }
+        return { k: 'unknown' };
+      }
+      case 'ctx': {
+        if (expr.name === '$this' && sc.recordType) {
+          if (fromId)
+            addEdge(fromId, typeNodeId(sc.recordType), memberVia === 'when' ? 'when' : 'context');
+          return { k: 'rec', name: sc.recordType };
+        }
+        if (expr.name === '$parent' && sc.recordType) {
+          const parents = [...(parentRecs.get(sc.recordType) ?? [])].sort(cmpLex);
+          if (parents.length === 1) {
+            if (fromId)
+              addEdge(fromId, typeNodeId(parents[0]), memberVia === 'when' ? 'when' : 'context');
+            return { k: 'rec', name: parents[0] };
+          }
+          if (parents.length > 1) {
+            if (fromId) {
+              for (const p of parents)
+                addEdge(fromId, typeNodeId(p), memberVia === 'when' ? 'when' : 'context');
+            }
+            return { k: 'union', arms: parents.map((name) => ({ k: 'rec', name })) };
+          }
+          if (fromId)
+            addEdge(fromId, typeNodeId(sc.recordType), memberVia === 'when' ? 'when' : 'context');
+          return { k: 'unknown' };
+        }
+        if (expr.name === '$root') {
+          if (stripRoot?.typeName && typeDeclsGlobal.has(stripRoot.typeName)) {
+            if (fromId)
+              addEdge(
+                fromId,
+                typeNodeId(stripRoot.typeName),
+                memberVia === 'when' ? 'when' : 'context',
+              );
+            return { k: 'rec', name: stripRoot.typeName };
+          }
+          if (singleRoots.length === 1 && fromId) {
+            addEdge(fromId, singleRoots[0], memberVia === 'when' ? 'when' : 'context');
+          }
+          return { k: 'unknown' };
+        }
+        return { k: 'unknown' };
+      }
+      case 'referrers': {
+        const imp = modEnvById.get(sc.mod.id)?.env.imports.get(expr.type);
+        const targetType = imp ? imp.name : expr.type;
+        if (fromId) {
+          const owner = memberOwnerType(targetType, expr.member);
+          if (recMemberDecls.get(targetType)?.has(expr.member)) {
+            addEdge(fromId, `${owner}.${expr.member}`, memberVia === 'when' ? 'when' : 'referrers');
+          } else if (typeDeclsGlobal.has(targetType)) {
+            addEdge(fromId, typeNodeId(targetType), memberVia === 'when' ? 'when' : 'referrers');
+          }
+        }
+        return { k: 'arr', elem: { k: 'ref', target: { k: 'rec', name: targetType } } };
+      }
+      case 'obj': {
+        for (const en of expr.entries) {
+          walkExpr(en.kind === 'spread' ? en.expr : en.val, fromId, sc, memberVia);
+        }
+        return { k: 'unknown' };
+      }
+      case 'arr': {
+        const elems: StaticShape[] = [];
+        for (const it of expr.items) {
+          const sh = walkExpr(it.expr, fromId, sc, memberVia);
+          elems.push(it.spread ? arrElemShape(sh) : sh);
+        }
+        const concrete = elems.filter((s) => s.k !== 'unknown');
+        return {
+          k: 'arr',
+          elem:
+            concrete.length === 1
+              ? concrete[0]
+              : concrete.length > 1
+                ? { k: 'union', arms: concrete }
+                : { k: 'unknown' },
+        };
+      }
+      case 'comp': {
+        const l2 = new Map(sc.locals);
+        const sc2: ScopeNames = { ...sc, locals: l2 };
+        for (const cl of expr.clauses) {
+          const iterShape = walkExpr(cl.iter, fromId, sc2, memberVia);
+          l2.set(cl.v, elemShapeOf(iterShape));
+          for (const f of cl.filters) walkExpr(f, fromId, sc2, memberVia);
+        }
+        return { k: 'arr', elem: walkExpr(expr.head, fromId, sc2, memberVia) };
+      }
+      case 'mapcomp': {
+        const l2 = new Map(sc.locals);
+        const sc2: ScopeNames = { ...sc, locals: l2 };
+        for (const cl of expr.clauses) {
+          const iterShape = walkExpr(cl.iter, fromId, sc2, memberVia);
+          l2.set(cl.v, elemShapeOf(iterShape));
+          for (const f of cl.filters) walkExpr(f, fromId, sc2, memberVia);
+        }
+        walkExpr(expr.key, fromId, sc2, memberVia);
+        return { k: 'map', val: walkExpr(expr.val, fromId, sc2, memberVia) };
+      }
+      case 'bin': {
+        const ls = walkExpr(expr.l, fromId, sc, memberVia);
+        walkExpr(expr.r, fromId, sc, memberVia);
+        if (expr.op === '??') return ls;
+        return { k: 'unknown' };
+      }
+      case 'un':
+        return walkExpr(expr.x, fromId, sc, memberVia);
+      case 'if': {
+        walkExpr(expr.c, fromId, sc, memberVia);
+        const ts = walkExpr(expr.t, fromId, sc, memberVia);
+        const fs = walkExpr(expr.f, fromId, sc, memberVia);
+        return ts.k !== 'unknown' ? ts : fs;
+      }
+      case 'lambda': {
+        const l2 = new Map(sc.locals);
+        for (const p of expr.params) l2.set(p, { k: 'unknown' });
+        walkExpr(expr.body, fromId, { ...sc, locals: l2 }, memberVia);
+        return { k: 'unknown' };
+      }
+      case 'call': {
+        const sp = stdCallPath(expr.fn);
+        if (sp && sp.length === 3 && sp[1] === 'array' && HIGHER_ORDER_ARRAY_METHODS.has(sp[2])) {
+          const iterShape = expr.args[0]
+            ? walkExpr(expr.args[0], fromId, sc, memberVia)
+            : ({ k: 'unknown' } as const);
+          const elem = arrElemShape(iterShape);
+          const mName = sp[2];
+          if (mName === 'fold' || mName === 'reduce') {
+            if (expr.args[1]) walkExpr(expr.args[1], fromId, sc, memberVia);
+            const cb = expr.args[2];
+            if (cb?.e === 'lambda') {
+              const l2 = new Map(sc.locals);
+              if (cb.params[0]) l2.set(cb.params[0], { k: 'unknown' });
+              if (cb.params[1]) l2.set(cb.params[1], elem);
+              walkExpr(cb.body, fromId, { ...sc, locals: l2 }, memberVia);
+            } else if (cb) {
+              walkExpr(cb, fromId, sc, memberVia);
+            }
+            return { k: 'unknown' };
+          }
+          const cb = expr.args[1];
+          let bodyShape: StaticShape = { k: 'unknown' };
+          if (cb?.e === 'lambda') {
+            const l2 = new Map(sc.locals);
+            if (cb.params[0]) l2.set(cb.params[0], elem);
+            bodyShape = walkExpr(cb.body, fromId, { ...sc, locals: l2 }, memberVia);
+          } else if (cb) {
+            walkExpr(cb, fromId, sc, memberVia);
+          }
+          for (let i = 2; i < expr.args.length; i++) walkExpr(expr.args[i], fromId, sc, memberVia);
+          if (mName === 'filter' || mName === 'sortBy') return { k: 'arr', elem };
+          if (mName === 'map') return { k: 'arr', elem: bodyShape };
+          if (mName === 'flatMap') return { k: 'arr', elem: arrElemShape(bodyShape) };
+          if (mName === 'find' || mName === 'first') return elem;
+          return { k: 'unknown' };
+        }
+        walkExpr(expr.fn, fromId, sc, memberVia);
+        for (const a of expr.args) walkExpr(a, fromId, sc, memberVia);
+        return { k: 'unknown' };
+      }
+      case 'member': {
+        if (expr.x.e === 'name') {
+          const lm = modEnvById.get(sc.mod.id);
+          const ns = lm?.env.namespaces.get(expr.x.name);
+          if (ns) {
+            const exp = ns.exports.get(expr.name);
+            if (exp) {
+              if (constDeclsGlobal.has(exp.name)) {
+                if (fromId)
+                  addEdge(fromId, `const:${exp.name}`, memberVia === 'when' ? 'when' : 'const');
+                const c = constDeclsGlobal.get(exp.name)!;
+                return c.type ? shapeOfType(c.type) : { k: 'unknown' };
+              }
+              if (funcDeclsGlobal.has(exp.name)) {
+                if (fromId)
+                  addEdge(fromId, `func:${exp.name}`, memberVia === 'when' ? 'when' : 'func');
+                const f = funcDeclsGlobal.get(exp.name)!;
+                return f.ret ? shapeOfType(f.ret) : { k: 'unknown' };
+              }
+            }
+            return { k: 'unknown' };
+          }
+        }
+        const target = walkExpr(expr.x, fromId, sc, memberVia);
+        return emitMemberRead(fromId, target, expr.name, sc, false, memberVia);
+      }
+      case 'index': {
+        const target = walkExpr(expr.x, fromId, sc, memberVia);
+        walkExpr(expr.i, fromId, sc, memberVia);
+        return elemShapeOf(target);
+      }
+      case 'with': {
+        const base = walkExpr(expr.base, fromId, sc, memberVia);
+        walkExpr(expr.patch, fromId, sc, memberVia);
+        return base;
+      }
+      case 'match': {
+        const subj = walkExpr(expr.subject, fromId, sc, memberVia);
+        const armShapes: StaticShape[] = [];
+        for (const arm of expr.arms) {
+          const l2 = new Map(sc.locals);
+          let armVarShape = subj;
+          if (arm.type) {
+            if (fromId) walkTypeEdges(arm.type, fromId, sc, 'type');
+            armVarShape = shapeOfType(arm.type, sc.typeParams);
+          }
+          l2.set(arm.v, armVarShape);
+          armShapes.push(walkExpr(arm.body, fromId, { ...sc, locals: l2 }, memberVia));
+        }
+        const concrete = armShapes.filter((s) => s.k !== 'unknown');
+        return concrete.length === 1
+          ? concrete[0]
+          : concrete.length > 1
+            ? { k: 'union', arms: concrete }
+            : { k: 'unknown' };
+      }
+    }
+  };
+
+  const walkRecordDeclMembers = (
+    list: IrMember[],
+    recName: string,
+    sc: ScopeNames,
+    guards: IrExpr[],
+  ) => {
+    const tLabel = renameType(recName);
+    for (const mem of list) {
+      if (
+        mem.m === 'required' ||
+        mem.m === 'optional' ||
+        mem.m === 'defaulted' ||
+        mem.m === 'derived' ||
+        mem.m === 'hidden'
+      ) {
+        const memId = `${tLabel}.${mem.name}`;
+        addNode({ id: memId, module: sc.mod.id, kind: 'member', memberKind: mem.m });
+        for (const g of guards) walkExpr(g, memId, sc, 'when');
+        if (mem.type) walkTypeEdges(mem.type, memId, sc, 'type');
+        if (mem.m === 'defaulted' || mem.m === 'derived' || mem.m === 'hidden') {
+          walkExpr(mem.expr, memId, sc, 'member');
+        }
+      } else if (mem.m === 'assert') {
+        const sev: IrSeverity = !mem.tail
+          ? 'error'
+          : mem.tail.t === 'inline'
+            ? mem.tail.severity
+            : (diagSev.get(mem.tail.name) ?? 'error');
+        const assertId = `${tLabel}#${mem.name}`;
+        addNode({ id: assertId, module: sc.mod.id, kind: 'assert', severity: sev });
+        for (const g of guards) walkExpr(g, assertId, sc, 'when');
+        walkExpr(mem.cond, assertId, sc, 'member');
+        if (mem.tail?.t === 'inline') {
+          for (const p of mem.tail.template) {
+            if (p.k === 'expr') walkExpr(p.expr, assertId, sc, 'member');
+          }
+        } else if (mem.tail?.t === 'ref') {
+          if (diagDeclsGlobal.has(mem.tail.name))
+            addEdge(assertId, `diagnostic:${mem.tail.name}`, 'diagnostic');
+          for (const a of mem.tail.args) walkExpr(a, assertId, sc, 'member');
+        }
+      } else if (mem.m === 'when') {
+        walkRecordDeclMembers(mem.body, recName, sc, [...guards, mem.cond]);
+      }
+    }
+  };
+
+  for (const mod of envelope.modules) {
+    for (const decl of mod.declarations) {
+      const tParams = new Set<string>();
+      if (decl.d === 'type') {
+        for (const p of decl.params ?? []) tParams.add(p.name);
+        const tId = typeNodeId(decl.name);
+        const baseSc: ScopeNames = {
+          mod,
+          typeParams: tParams,
+          recordType: decl.name,
+          locals: new Map(),
+        };
+        if (decl.type.k === 'record') {
+          walkRecordDeclMembers(decl.type.members, decl.name, baseSc, []);
+        } else if (decl.type.k === 'named' && decl.type.ext?.k === 'record') {
+          if (typeDeclsGlobal.has(decl.type.name)) addEdge(tId, typeNodeId(decl.type.name), 'type');
+          walkRecordDeclMembers(decl.type.ext.members, decl.name, baseSc, []);
+        } else {
+          walkTypeEdges(decl.type, tId, { mod, typeParams: tParams, locals: new Map() }, 'type');
+        }
+        if (decl.tail?.t === 'inline') {
+          for (const p of decl.tail.template) {
+            if (p.k === 'expr') walkExpr(p.expr, tId, baseSc, 'member');
+          }
+        } else if (decl.tail?.t === 'ref') {
+          if (diagDeclsGlobal.has(decl.tail.name))
+            addEdge(tId, `diagnostic:${decl.tail.name}`, 'diagnostic');
+          for (const a of decl.tail.args) walkExpr(a, tId, baseSc, 'member');
+        }
+      } else if (decl.d === 'diagnostic') {
+        const dId = `diagnostic:${decl.name}`;
+        const locals = new Map<string, StaticShape>();
+        const sc: ScopeNames = { mod, typeParams: new Set(), locals };
+        for (const p of decl.params) {
+          walkTypeEdges(p.type, dId, sc, 'type');
+          locals.set(p.name, shapeOfType(p.type));
+        }
+        for (const p of decl.template) {
+          if (p.k === 'expr') walkExpr(p.expr, dId, sc, 'member');
+        }
+      } else if (decl.d === 'const') {
+        const cId = `const:${decl.name}`;
+        const sc: ScopeNames = { mod, typeParams: new Set(), locals: new Map() };
+        if (decl.type) walkTypeEdges(decl.type, cId, sc, 'type');
+        walkExpr(decl.expr, cId, sc, 'member');
+      } else if (decl.d === 'func') {
+        const fId = `func:${decl.name}`;
+        const locals = new Map<string, StaticShape>();
+        const sc: ScopeNames = { mod, typeParams: new Set(), locals };
+        for (const p of decl.params) {
+          walkTypeEdges(p.type, fId, sc, 'type');
+          locals.set(p.name, shapeOfType(p.type));
+        }
+        if (decl.ret) walkTypeEdges(decl.ret, fId, sc, 'type');
+        walkExpr(decl.body, fId, sc, 'member');
+      } else if (decl.d === 'input') {
+        if (stripRoot?.inputName && decl.name === stripRoot.inputName) continue;
+        const iId = `input:${decl.name}`;
+        const sc: ScopeNames = { mod, typeParams: new Set(), locals: new Map() };
+        walkTypeEdges(decl.type, iId, sc, 'type');
+        if (decl.fallback) walkExpr(decl.fallback, iId, sc, 'member');
+      } else if (decl.d === 'output') {
+        const oId = `output:${decl.name}`;
+        const sc: ScopeNames = { mod, typeParams: new Set(), locals: new Map() };
+        walkTypeEdges(decl.type, oId, sc, 'type');
+        walkExpr(decl.expr, oId, sc, 'member');
+      } else if (decl.d === 'dimension') {
+        const dimId = `dimension:${decl.name}`;
+        for (const term of decl.terms ?? []) {
+          addEdge(dimId, ensureDimensionNode(term.name, mod.id), 'bound');
+        }
+      } else if (decl.d === 'unit') {
+        const uId = `unit:${decl.name}`;
+        if (decl.dim) addEdge(uId, ensureDimensionNode(decl.dim, mod.id), 'bound');
+        if (decl.base) addEdge(uId, ensureUnitNode(decl.base, mod.id), 'bound');
+        if (decl.factor) {
+          walkExpr(decl.factor, uId, { mod, typeParams: new Set(), locals: new Map() }, 'member');
+        }
+      }
+    }
+  }
+
+  const nodes = [...nodesMap.values()].sort((a, b) => cmpLex(a.id, b.id));
+  const edges = [...edgeMap.values()].sort(
+    (a, b) => cmpLex(a.from, b.from) || cmpLex(a.to, b.to) || cmpLex(a.via, b.via),
+  );
+  const allIds = new Set<string>(nodes.map((n) => n.id));
+  for (const e of edges) {
+    allIds.add(e.from);
+    allIds.add(e.to);
+  }
+  const sortedIds = [...allIds].sort(cmpLex);
+  const forwardSets = new Map<string, Set<string>>();
+  const reverseSets = new Map<string, Set<string>>();
+  for (const id of sortedIds) {
+    forwardSets.set(id, new Set());
+    reverseSets.set(id, new Set());
+  }
+  for (const e of edges) {
+    forwardSets.get(e.from)!.add(e.to);
+    reverseSets.get(e.to)!.add(e.from);
+  }
+  const forward: Record<string, string[]> = {};
+  const reverse: Record<string, string[]> = {};
+  for (const id of sortedIds) {
+    forward[id] = [...forwardSets.get(id)!].sort(cmpLex);
+    reverse[id] = [...reverseSets.get(id)!].sort(cmpLex);
+  }
+  return {
+    nodes,
+    edges,
+    forward,
+    reverse,
+    forwardTransitive: computeTransitiveMap(sortedIds, forward),
+    reverseTransitive: computeTransitiveMap(sortedIds, reverse),
+  };
+}
+
+function normalizeEngineNodeKey(rawKey: string, stripRoot?: string): string | null {
+  if (rawKey.startsWith('round:')) return null;
+  if (rawKey.startsWith('snapshot:')) return normalizeEngineNodeKey(rawKey.slice(9), stripRoot);
+  if (rawKey.startsWith('const:')) {
+    const body = rawKey.slice(6);
+    const bar = body.indexOf('|');
+    return `const:${bar >= 0 ? body.slice(bar + 1) : body}`;
+  }
+  if (rawKey.startsWith('edge:')) {
+    const parts = rawKey.slice(5).split('|');
+    if (parts.length >= 3) {
+      const target = normalizeTracePath(parts.slice(2).join('|'), stripRoot);
+      return `edge:${parts[0]}|${parts[1]}|${target}`;
+    }
+    return rawKey;
+  }
+  if (rawKey.startsWith('assert:')) {
+    const body = rawKey.slice(7);
+    const hash = body.indexOf('#');
+    if (hash >= 0) {
+      return `assert:${normalizeTracePath(body.slice(0, hash), stripRoot)}${body.slice(hash)}`;
+    }
+    return `assert:${normalizeTracePath(body, stripRoot)}`;
+  }
+  if (rawKey.startsWith('root:')) {
+    const rName = rawKey.slice(5);
+    return `root:${stripRoot && rName === stripRoot ? '$' : rName}`;
+  }
+  if (rawKey.startsWith('value:')) {
+    return `value:${normalizeTracePath(rawKey.slice(6), stripRoot)}`;
+  }
+  return normalizeTracePath(rawKey, stripRoot);
+}
+
+function buildRuntimeDependencyTrace<Out = unknown>(
+  entry: Module,
+  eng: any,
+  diagnostics: CoreDiagnostic[],
+  stripRoot?: string,
+): RuntimeDependencyTrace<Out> {
+  const issues = diagnostics.map((d) => coreDiagToSchemaIssue(d, stripRoot));
+  const ok = !diagnostics.some((d) => d.severity === 'error');
+  const insts: RecInst[] = entry.env.registry ?? [];
+  const instByNormPath = new Map<string, RecInst>();
+  for (const inst of insts) {
+    instByNormPath.set(normalizeTracePath(pathStr(inst.path), stripRoot), inst);
+  }
+
+  const instances: RuntimeInstanceNode[] = [];
+  const instancesByTypeSets = new Map<string, Set<string>>();
+  for (const inst of insts) {
+    const p = normalizeTracePath(pathStr(inst.path), stripRoot);
+    const parentPath = inst.parent
+      ? normalizeTracePath(pathStr(inst.parent.path), stripRoot)
+      : null;
+    const node: RuntimeInstanceNode = {
+      path: p,
+      ...(inst.typeName ? { type: inst.typeName } : {}),
+      parent: parentPath,
+    };
+    instances.push(node);
+    if (inst.typeName) {
+      (
+        instancesByTypeSets.get(inst.typeName) ??
+        instancesByTypeSets.set(inst.typeName, new Set()).get(inst.typeName)!
+      ).add(p);
+    }
+  }
+  instances.sort((a, b) => cmpLex(a.path, b.path));
+  const instancesByType: Record<string, string[]> = {};
+  for (const ty of [...instancesByTypeSets.keys()].sort(cmpLex)) {
+    instancesByType[ty] = [...instancesByTypeSets.get(ty)!].sort(cmpLex);
+  }
+
+  const refs: RuntimeRefEdge[] = [];
+  const refSeen = new Set<string>();
+  const collectRefValue = (
+    fromPath: string,
+    member: string,
+    slotPath: string,
+    v: unknown,
+  ): void => {
+    if (isRef(v)) {
+      const toPath = normalizeTracePath(pathStr((v as { segs: Seg[] }).segs), stripRoot);
+      const targetType = instByNormPath.get(toPath)?.typeName;
+      const key = `${fromPath}\0${member}\0${slotPath}\0${toPath}`;
+      if (!refSeen.has(key)) {
+        refSeen.add(key);
+        refs.push({
+          from: fromPath,
+          member,
+          slotPath,
+          to: toPath,
+          ...(targetType ? { targetType } : {}),
+        });
+      }
+      return;
+    }
+    if (isArr(v)) {
+      (v as { items: unknown[] }).items.forEach((it, idx) =>
+        collectRefValue(fromPath, member, `${slotPath}[${idx}]`, it),
+      );
+      return;
+    }
+    if (isMap(v)) {
+      for (const [k, mv] of (v as { entries: Map<string, unknown> }).entries) {
+        collectRefValue(fromPath, member, `${slotPath}[${JSON.stringify(k)}]`, mv);
+      }
+    }
+  };
+  for (const inst of insts) {
+    const fromPath = normalizeTracePath(pathStr(inst.path), stripRoot);
+    for (const [member, slot] of inst.slots) {
+      if (slot.state === 'ok') {
+        collectRefValue(fromPath, member, `${fromPath}.${member}`, slot.value);
+      }
+    }
+  }
+  refs.sort(
+    (a, b) => cmpLex(a.from, b.from) || cmpLex(a.slotPath, b.slotPath) || cmpLex(a.to, b.to),
+  );
+  const outboundRefs: Record<string, RuntimeRefEdge[]> = {};
+  const inboundRefs: Record<string, RuntimeRefEdge[]> = {};
+  for (const r of refs) {
+    (outboundRefs[r.from] ??= []).push(r);
+    (inboundRefs[r.to] ??= []).push(r);
+  }
+
+  const rawTrace: ConstraintTraceEntry[] = (eng?.constraintTrace as ConstraintTraceEntry[]) ?? [];
+  const constraints: RuntimeConstraintStatus[] = rawTrace
+    .map((c) => {
+      const normReads = [
+        ...new Set(
+          c.reads
+            .map((r) => normalizeEngineNodeKey(r, stripRoot))
+            .filter((x): x is string => x !== null),
+        ),
+      ].sort(cmpLex);
+      return {
+        id: normalizeEngineNodeKey(c.id, stripRoot) ?? c.id,
+        instance: normalizeTracePath(c.instance, stripRoot),
+        ...(c.type ? { type: c.type } : {}),
+        name: c.name,
+        severity: c.severity,
+        status: c.status,
+        reads: normReads,
+      };
+    })
+    .sort((a, b) => cmpLex(a.id, b.id));
+
+  const forwardSets = new Map<string, Set<string>>();
+  const ensureKey = (k: string): Set<string> => {
+    let s = forwardSets.get(k);
+    if (!s) {
+      s = new Set();
+      forwardSets.set(k, s);
+    }
+    return s;
+  };
+  for (const c of constraints) {
+    const fSet = ensureKey(c.id);
+    for (const r of c.reads) {
+      fSet.add(r);
+      ensureKey(r);
+    }
+  }
+  const rawReads: Map<string, Set<string>> = eng?.reads ?? new Map();
+  for (const [readerRaw, depsRaw] of rawReads) {
+    const reader = normalizeEngineNodeKey(readerRaw, stripRoot);
+    if (!reader) continue;
+    const fSet = ensureKey(reader);
+    for (const depRaw of depsRaw) {
+      const dep = normalizeEngineNodeKey(depRaw, stripRoot);
+      if (!dep || dep === reader) continue;
+      fSet.add(dep);
+      ensureKey(dep);
+      if (dep.startsWith('edge:')) {
+        const parts = dep.slice(5).split('|');
+        const edgeType = parts[0];
+        const edgeMember = parts[1];
+        const edgeSet = ensureKey(dep);
+        for (const cand of insts) {
+          if (cand.typeName !== edgeType || !cand.slots.has(edgeMember)) continue;
+          const slotKey = `${normalizeTracePath(pathStr(cand.path), stripRoot)}.${edgeMember}`;
+          edgeSet.add(slotKey);
+          ensureKey(slotKey);
+        }
+      }
+    }
+  }
+  for (const inst of instances) {
+    const rawInst = instByNormPath.get(inst.path);
+    if (!rawInst) continue;
+    for (const [member, slot] of rawInst.slots) {
+      if (slot.kind !== 'opt' || slot.state !== 'absent') {
+        ensureKey(`${inst.path}.${member}`);
+      }
+    }
+  }
+
+  const allKeys = [...forwardSets.keys()].sort(cmpLex);
+  const reverseSets = new Map<string, Set<string>>();
+  for (const k of allKeys) reverseSets.set(k, new Set());
+  for (const [reader, deps] of forwardSets) {
+    for (const dep of deps) reverseSets.get(dep)!.add(reader);
+  }
+  const forward: Record<string, string[]> = {};
+  const reverse: Record<string, string[]> = {};
+  for (const k of allKeys) {
+    forward[k] = [...forwardSets.get(k)!].sort(cmpLex);
+    reverse[k] = [...reverseSets.get(k)!].sort(cmpLex);
+  }
+
+  return {
+    ok,
+    issues,
+    instances,
+    instancesByType,
+    refs,
+    outboundRefs,
+    inboundRefs,
+    constraints,
+    forward,
+    reverse,
+    forwardTransitive: computeTransitiveMap(allKeys, forward),
+    reverseTransitive: computeTransitiveMap(allKeys, reverse),
+  };
+}
+
 /** Compiled, static-checked Decl universe ready for validation, evaluation, and inspection. */
 export class CompiledModel {
-  private readonly entryId: string;
   private readonly entryFile: string;
-  private readonly units: CompiledUnitMeta[];
   private readonly compileDiags: CoreDiagnostic[];
   private readonly summary: ModelSummary;
   private readonly isPortable: boolean;
+  readonly envelope: IrEnvelope;
+  readonly linkedModules: Module[];
+  readonly linkedEntry: Module;
+  readonly programsCache: Programs;
+  private readonly staticDepsCache = new Map<string, StaticDependencyGraph>();
 
   constructor(
-    entryId: string,
     entryFile: string,
-    units: CompiledUnitMeta[],
     compileDiags: CoreDiagnostic[],
     summary: ModelSummary,
     portable: boolean,
+    envelope: IrEnvelope,
+    linkedModules: Module[],
+    linkedEntry: Module,
   ) {
-    this.entryId = entryId;
     this.entryFile = entryFile;
-    this.units = units;
     this.compileDiags = compileDiags;
     this.summary = summary;
     this.isPortable = portable;
+    this.envelope = envelope;
+    this.linkedModules = linkedModules;
+    this.linkedEntry = linkedEntry;
+    this.programsCache = new Programs();
   }
 
   /** Return static diagnostics produced during linking and semantic checking. */
@@ -980,6 +2304,48 @@ export class CompiledModel {
   /** Return the deterministic structural summary of the compiled model. */
   inspect(): ModelSummary {
     return this.summary;
+  }
+
+  /** Return compile-time bidirectional dependency graph across types, members, constraints, diagnostics, bounds, and refs. */
+  dependencies(options?: { stripRoot?: StripRootSpec }): StaticDependencyGraph {
+    const cacheKey = `${options?.stripRoot?.typeName ?? ''}\0${options?.stripRoot?.inputName ?? ''}`;
+    let hit = this.staticDepsCache.get(cacheKey);
+    if (!hit) {
+      hit = buildStaticDependencyGraph(this.envelope, this.linkedModules, options?.stripRoot);
+      this.staticDepsCache.set(cacheKey, hit);
+    }
+    return hit;
+  }
+
+  /** Return direct or transitive upstream dependencies read/referenced by `id`. */
+  depsOf(id: string, options?: DependencyQueryOptions & { stripRoot?: StripRootSpec }): string[] {
+    const graph = this.dependencies({ stripRoot: options?.stripRoot });
+    const map = options?.transitive ? graph.forwardTransitive : graph.forward;
+    return map[id] ? [...map[id]] : [];
+  }
+
+  /** Return direct or transitive downstream dependents impacted by `id`. */
+  dependentsOf(
+    id: string,
+    options?: DependencyQueryOptions & { stripRoot?: StripRootSpec },
+  ): string[] {
+    const graph = this.dependencies({ stripRoot: options?.stripRoot });
+    const map = options?.transitive ? graph.reverseTransitive : graph.reverse;
+    return map[id] ? [...map[id]] : [];
+  }
+
+  private resetLinkedUniverse(): void {
+    this.linkedEntry.env.roots.clear();
+    this.linkedEntry.env.registry.splice(0);
+    this.linkedEntry.env.diagnostics.length = 0;
+    for (const mod of this.linkedModules) {
+      mod.env.muted = 0;
+      mod.env.onConstDiag = undefined;
+      for (const c of mod.env.consts.values()) {
+        c.state = 'unforced';
+        delete c.value;
+      }
+    }
   }
 
   private bindInputs(
@@ -1009,7 +2375,9 @@ export class CompiledModel {
           error: makeCoreDiagnostic(
             this.entryFile,
             'error',
-            `bound document cannot be parsed: ${err?.message ?? String(err)}`,
+            src.kind === 'json'
+              ? 'bound document is not well-formed JSON'
+              : `bound document cannot be parsed: ${err?.message ?? String(err)}`,
             name,
             { code: 'E6004' },
           ),
@@ -1020,26 +2388,30 @@ export class CompiledModel {
     return { binds };
   }
 
-  private runWithInputs(inputs?: Record<string, CoreInput>): {
+  private runWithInputs(
+    inputs?: Record<string, CoreInput>,
+    opts?: { track?: boolean; tracePerConstraint?: boolean },
+  ): {
     entry?: Module;
     eng?: any;
     diagnostics: CoreDiagnostic[];
   } {
-    const linked = linkModules(
-      this.units.map((u) => u.unit),
-      this.entryId,
-    );
-    if (!linked.entry) {
-      return { diagnostics: [...this.compileDiags] };
-    }
-    const bound = this.bindInputs(linked.modules, inputs);
+    this.resetLinkedUniverse();
+    const bound = this.bindInputs(this.linkedModules, inputs);
     if (bound.error) {
-      return { diagnostics: [...this.compileDiags, bound.error] };
+      return {
+        entry: this.linkedEntry,
+        diagnostics: [...this.compileDiags, bound.error],
+      };
     }
-    const { eng, diags } = runUniverse(linked.modules, linked.entry, bound.binds ?? []);
+    const { eng, diags } = runUniverse(this.linkedModules, this.linkedEntry, bound.binds ?? [], {
+      programs: this.programsCache,
+      track: opts?.track,
+      tracePerConstraint: opts?.tracePerConstraint,
+    });
     const runtimeDiags = diags.map((d) => diagToCoreDiagnostic(this.entryFile, d));
     return {
-      entry: linked.entry,
+      entry: this.linkedEntry,
       eng,
       diagnostics: [...this.compileDiags, ...runtimeDiags],
     };
@@ -1100,6 +2472,39 @@ export class CompiledModel {
       diagnostics: res.diagnostics,
       portable: this.isPortable,
     };
+  }
+
+  /** Execute an opt-in tracked run returning instances, `ref<T>` links, per-constraint traces, and forward/reverse read maps. */
+  traceDependencies(
+    inputs?: Record<string, CoreInput>,
+    options?: { stripRoot?: string; outputs?: string[] },
+  ): RuntimeDependencyTrace {
+    const res = this.runWithInputs(inputs, { track: true, tracePerConstraint: true });
+    const trace = buildRuntimeDependencyTrace(
+      res.entry ?? this.linkedEntry,
+      res.eng,
+      res.diagnostics,
+      options?.stripRoot,
+    );
+    if (trace.ok && res.entry && res.eng) {
+      const names =
+        options?.outputs ??
+        res.entry.env.outputs.filter((o: any) => o.exported).map((o: any) => o.name as string);
+      if (names.length > 0) {
+        const outputsJson: Record<string, string> = {};
+        const outputsValue: Record<string, CoreValue> = {};
+        for (const name of names) {
+          if (res.entry.env.roots.has(name)) {
+            const jsonText = res.eng.serialize(res.entry.env.roots.get(name), name) as string;
+            outputsJson[name] = jsonText;
+            outputsValue[name] = jsonToCoreValue(jsonText);
+          }
+        }
+        trace.outputsJson = outputsJson;
+        trace.outputsValue = outputsValue;
+      }
+    }
+    return trace;
   }
 }
 
@@ -1163,6 +2568,7 @@ export function compileModel(envelope: IrEnvelope, options?: CompileOptions): Co
     for (const diag of checkSemanticModule(mod.decls, mod.env)) {
       diagnostics.push(tagMetaDiag(meta, diag));
     }
+    mod.env.onConstDiag = undefined;
   }
   const hasErr = diagnostics.some((diag) => diag.severity === 'error') || !linked.entry;
   if (hasErr) {
@@ -1171,7 +2577,15 @@ export function compileModel(envelope: IrEnvelope, options?: CompileOptions): Co
   const summary = buildSummary(envelope, portable);
   return {
     ok: true,
-    model: new CompiledModel(envelope.entry, entryFile, unitsMeta, diagnostics, summary, portable),
+    model: new CompiledModel(
+      entryFile,
+      diagnostics,
+      summary,
+      portable,
+      envelope,
+      linked.modules,
+      linked.entry!,
+    ),
     diagnostics,
     portable,
   };

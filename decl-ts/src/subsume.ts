@@ -153,6 +153,8 @@ export function subsumes(env: Env, a: RT, b: RT, assume: Assume = new Map()): bo
       }
       return true;
     }
+    case 'any':
+      return true;
   }
   return false;
 }

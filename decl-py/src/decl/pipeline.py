@@ -10,7 +10,6 @@ from typing import Any
 
 from .checker import check_module
 from .engine import Engine
-from .parse import parse_source
 from .qengine.qeval import Unsupported, qevaluate
 from .semantics import Env, Scope, sort_diags
 
@@ -51,6 +50,8 @@ def run_pipeline(decls: list[Any]) -> dict[str, Any]:
 def evaluate_source(source: str) -> dict[str, Any]:
     """Parse, check, and evaluate one module given as source text. Returns
     {"phase", "ok", "parse_errors", "checks", "diagnostics", "outputs", "inputs"}."""
+    from .parse import parse_source
+
     parsed = parse_source(source)
     decls, errors = parsed["decls"], parsed["errors"]
     inputs = [d["name"] for d in decls if d["d"] == "input"]

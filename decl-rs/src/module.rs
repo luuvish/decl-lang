@@ -2,9 +2,10 @@
 //! §8.8): files are modules, the import graph is acyclic, exports are
 //! explicit; packages (§8.6–8.7) plug in through the resolver hook.
 use crate::ast::*;
-use crate::engine::{Engine, RootSrc};
+use crate::engine::{Engine, EngineEvaluateOptions, RootSrc};
 use crate::package::Resolver;
 use crate::parse::parse_source;
+use crate::qengine::programs::Programs;
 use crate::semantics::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -518,6 +519,17 @@ pub struct Bind {
     pub raw: Value,
 }
 
+/// Options for [`run_universe_with_options`].
+#[derive(Clone, Default)]
+pub struct RunUniverseOptions {
+    /// Shared query-engine compiled programs cache reused across runs.
+    pub programs: Option<Rc<Programs>>,
+    /// Record dependency reads from phase 1 onward.
+    pub track: bool,
+    /// Collect per-constraint assertion execution traces during validation.
+    pub trace_per_constraint: bool,
+}
+
 /// Evaluate a universe: bind the documents to their inputs, then every root of
 /// every module (§9.2), force, validate; returns the entry's engine and every
 /// diagnostic in canonical order.
@@ -525,6 +537,17 @@ pub fn run_universe(
     mods: &[Rc<Module>],
     entry: &Rc<Module>,
     binds: Vec<Bind>,
+) -> (Rc<Engine>, Vec<Diag>) {
+    run_universe_with_options(mods, entry, binds, RunUniverseOptions::default())
+}
+
+/// Evaluate a universe with explicit tracking, shared `Programs` cache, and
+/// per-constraint trace options.
+pub fn run_universe_with_options(
+    mods: &[Rc<Module>],
+    entry: &Rc<Module>,
+    binds: Vec<Bind>,
+    options: RunUniverseOptions,
 ) -> (Rc<Engine>, Vec<Diag>) {
     // the query engine, when selected, evaluates the universe in place of the
     // tree walker (qengine/DESIGN.md); an unhandled form falls back, unless
@@ -544,7 +567,14 @@ pub fn run_universe(
                     .clone(),
             })
             .collect();
-        match crate::qengine::qeval::run_universe(&m_envs, &entry.env, &bspecs, false) {
+        let qopts = crate::qengine::qeval::QEvalOptions {
+            programs: options.programs.clone(),
+            track: options.track,
+            trace_per_constraint: options.trace_per_constraint,
+        };
+        match crate::qengine::qeval::run_universe_with_options(
+            &m_envs, &entry.env, &bspecs, false, qopts,
+        ) {
             Ok((report, eng)) => return (eng, report.diagnostics),
             Err(u) => {
                 if crate::pipeline::strict_qengine() {
@@ -566,7 +596,7 @@ pub fn run_universe(
             }
         }
     }
-    let eng = Engine::evaluate(
+    let eng = Engine::evaluate_with_options(
         &entry.env,
         &|eng| {
             for m in mods {
@@ -596,7 +626,12 @@ pub fn run_universe(
                 }
             }
         },
-        false,
+        EngineEvaluateOptions {
+            track: options.track,
+            shared_programs: options.programs,
+            trace_per_constraint: options.trace_per_constraint,
+            ..EngineEvaluateOptions::default()
+        },
     );
     eng.validate_all("");
     // §6.7: evaluation- and validation-time diagnostics in (path, id) order

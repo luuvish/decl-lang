@@ -46,6 +46,7 @@ TS_LSP = ROOT / "decl-ts/src/lsp.ts"
 RUST_BIN = ROOT / "target/release/decl"
 RUST_API = ROOT / "target/release/examples/api_corpus"
 RUST_IR = ROOT / "target/release/examples/ir_corpus"
+RUST_SCHEMA = ROOT / "target/release/examples/schema_corpus"
 PYTHON = os.environ.get("DECL_PYTHON") or sys.executable
 
 only = None
@@ -55,16 +56,19 @@ RUNTIMES: dict[str, list[str]] = {}
 LSP_SERVERS: dict[str, list[str]] = {}
 API_DRIVERS: dict[str, list[str]] = {}
 IR_DRIVERS: dict[str, list[str]] = {}
+SCHEMA_DRIVERS: dict[str, list[str]] = {}
 if only in (None, "rust"):
     RUNTIMES["rust"] = [str(RUST_BIN)]
     LSP_SERVERS["rust"] = [str(ROOT / "target/release/decl-lsp")]
     API_DRIVERS["rust"] = [str(RUST_API)]
     IR_DRIVERS["rust"] = [str(RUST_IR)]
+    SCHEMA_DRIVERS["rust"] = [str(RUST_SCHEMA)]
 if only in (None, "python"):
     RUNTIMES["python"] = [PYTHON, "-m", "decl"]
     LSP_SERVERS["python"] = [PYTHON, "-m", "decl.lsp"]
     API_DRIVERS["python"] = [PYTHON, str(ROOT / "decl-py/scripts/api_corpus.py")]
     IR_DRIVERS["python"] = [PYTHON, str(ROOT / "decl-py/scripts/ir_corpus.py")]
+    SCHEMA_DRIVERS["python"] = [PYTHON, str(ROOT / "decl-py/scripts/schema_corpus.py")]
 if not RUNTIMES:
     sys.exit(f"unknown runtime {only!r} (rust | python)")
 
@@ -78,6 +82,8 @@ if "rust" in RUNTIMES and not RUST_API.exists():
     missing.append("target/release/examples/api_corpus (run `cargo build --release --examples`)")
 if "rust" in RUNTIMES and not RUST_IR.exists():
     missing.append("target/release/examples/ir_corpus (run `cargo build --release --examples`)")
+if "rust" in RUNTIMES and not RUST_SCHEMA.exists():
+    missing.append("target/release/examples/schema_corpus (run `cargo build --release --examples`)")
 if "python" in RUNTIMES:
     probe = subprocess.run([PYTHON, "-c", "import decl"], capture_output=True, text=True, cwd=str(ROOT))
     if probe.returncode:
@@ -577,6 +583,22 @@ for i, want in enumerate(ir_expected):
         verdicts[n] = ref_ok and same_json(nat_v, want)
         detail[n] = ("the reference differs from the expected answer — " if not ref_ok else "") + f"expected={canonical(want)[:160]} | ref={canonical(ref_v)[:160]} | {n}={canonical(nat_v)[:160]}"
     row(f"ir: {want['name']}", verdicts, detail)
+
+# ---------------------------------------------------------------- schema
+# Stage 2 schema / validator / json-schema (tests/schema): exact structure and key order
+schema_expected = json.loads((ROOT / "tests/schema/expected.json").read_text(encoding="utf-8"))
+print(f"== schema: {len(schema_expected)} cases of tests/schema through the three schema implementations, against tests/schema/expected.json")
+schema_ref = api_answers(["node", str(ROOT / "decl-ts/scripts/schema-corpus.ts")])
+schema_nat = {n: api_answers(cmd) for n, cmd in SCHEMA_DRIVERS.items()}
+for i, want in enumerate(schema_expected):
+    ref_v = schema_ref[i] if i < len(schema_ref) else None
+    ref_ok = same_json(ref_v, want)
+    verdicts, detail = {}, {}
+    for n in names:
+        nat_v = schema_nat[n][i] if i < len(schema_nat[n]) else None
+        verdicts[n] = ref_ok and same_json(nat_v, want)
+        detail[n] = ("the reference differs from the expected answer — " if not ref_ok else "") + f"expected={canonical(want)[:160]} | ref={canonical(ref_v)[:160]} | {n}={canonical(nat_v)[:160]}"
+    row(f"schema: {want['name']}", verdicts, detail)
 
 # ---------------------------------------------------------------- lsp
 print("== decl-lsp --version: the same line from the three servers (exit, stdout, stderr)")

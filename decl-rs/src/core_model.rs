@@ -3,17 +3,25 @@
 
 use crate::ast::Loc;
 use crate::checker::check_semantic_module;
+use crate::engine::{ConstraintTraceEntry, Engine};
 use crate::ir::{
     canonical_float, diag_to_core_diagnostic, fail_msg, ir_to_decls, make_core_diagnostic,
-    validate_ir_envelope, validate_json_rfc8259, CoreDiagnostic, IrDecl, IrDeclBody, IrDimTerm,
-    IrElseTail, IrEnvelope, IrExpr, IrMember, IrMemberBody, IrModule, IrObjEntry, IrOrigin,
-    IrSeverity, IrTemplatePart, IrType, IrTypeParam, IrTypedParam, IR_VERSION,
+    validate_ir_envelope, validate_json_rfc8259, CoreDiagnostic, IrBound, IrDecl, IrDeclBody,
+    IrDimTerm, IrElseTail, IrEnvelope, IrExpr, IrMember, IrMemberBody, IrModule, IrObjEntry,
+    IrOrigin, IrSeverity, IrTemplatePart, IrType, IrTypeParam, IrTypedParam, IR_VERSION,
 };
-use crate::module::{link_modules, run_universe, Bind, Module, ModuleUnit};
-use crate::semantics::{json_str, read_json, sort_diags, Num, Value};
+use crate::module::{
+    link_modules, run_universe_with_options, Bind, Module, ModuleUnit, RunUniverseOptions,
+};
+use crate::qengine::programs::Programs;
+use crate::semantics::{
+    json_str, parse_path, path_str, read_json, seg_text, sort_diags, MKind, Num, Seg, SlotState,
+    Value,
+};
 use indexmap::IndexMap;
 use num_bigint::BigInt;
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 // ---------------- lossless values and inputs ----------------
@@ -109,7 +117,7 @@ pub fn core_value_to_json(val: &CoreValue) -> Result<String, String> {
     }
 }
 
-fn value_to_core_value(v: &Value) -> Result<CoreValue, String> {
+pub(crate) fn value_to_core_value(v: &Value) -> Result<CoreValue, String> {
     match v {
         Value::Null => Ok(CoreValue::Null),
         Value::Bool(b) => Ok(CoreValue::Bool(*b)),
@@ -146,7 +154,7 @@ pub fn json_to_core_value(json_text: &str) -> Result<CoreValue, String> {
     value_to_core_value(&raw)
 }
 
-fn core_value_to_value(val: &CoreValue) -> Result<Value, String> {
+pub(crate) fn core_value_to_value(val: &CoreValue) -> Result<Value, String> {
     match val {
         CoreValue::Null => Ok(Value::Null),
         CoreValue::Bool(b) => Ok(Value::Bool(*b)),
@@ -1716,6 +1724,2254 @@ fn build_summary(envelope: &IrEnvelope, portable: bool) -> ModelSummary {
     }
 }
 
+/// Single segment of a normalized runtime path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathSeg {
+    /// Object field or map key segment.
+    Key(String),
+    /// Array element index segment.
+    Index(usize),
+}
+
+/// Unified Stage 2 diagnostic issue returned by schema validators and runtime traces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaIssue {
+    /// Optional diagnostic code (e.g. `E4001`, `E6001`).
+    pub code: Option<String>,
+    /// Optional constraint or rule identifier.
+    pub id: Option<String>,
+    /// Severity level (`error`, `warn`, or `info`).
+    pub severity: IrSeverity,
+    /// Rendered diagnostic message.
+    pub message: String,
+    /// Normalized path segments relative to the validated root value.
+    pub path: Vec<PathSeg>,
+    /// Normalized canonical Decl path string (e.g. `$.port`).
+    pub decl_path: String,
+}
+
+/// Edge category in the static schema-level dependency graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DependencyEdgeKind {
+    /// Structural type reference edge.
+    Type,
+    /// Bound constant, unit, or dimension edge.
+    Bound,
+    /// Record member read edge.
+    Member,
+    /// Reference field (`ref<T>`) edge.
+    Ref,
+    /// Inverse `$referrers` query edge.
+    Referrers,
+    /// `when` guard dependency edge.
+    When,
+    /// Named diagnostic template edge.
+    Diagnostic,
+    /// Lexical context variable (`$this`, `$parent`, `$root`) edge.
+    Context,
+    /// Module constant read edge.
+    Const,
+    /// Pure helper function call edge.
+    Func,
+    /// Input or output root read edge.
+    Root,
+}
+
+impl DependencyEdgeKind {
+    /// Return the wire/JSON string name of this edge kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+            Self::Bound => "bound",
+            Self::Member => "member",
+            Self::Ref => "ref",
+            Self::Referrers => "referrers",
+            Self::When => "when",
+            Self::Diagnostic => "diagnostic",
+            Self::Context => "context",
+            Self::Const => "const",
+            Self::Func => "func",
+            Self::Root => "root",
+        }
+    }
+}
+
+/// Node category in the static schema-level dependency graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticDependencyNodeKind {
+    /// Type declaration node.
+    Type,
+    /// Record member node.
+    Member,
+    /// Record assertion node.
+    Assert,
+    /// Diagnostic template node.
+    Diagnostic,
+    /// Physical dimension node.
+    Dimension,
+    /// Physical unit node.
+    Unit,
+    /// Constant declaration node.
+    Const,
+    /// Function declaration node.
+    Func,
+    /// Input root node.
+    Input,
+    /// Output root node.
+    Output,
+}
+
+impl StaticDependencyNodeKind {
+    /// Return the wire/JSON string name of this node kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+            Self::Member => "member",
+            Self::Assert => "assert",
+            Self::Diagnostic => "diagnostic",
+            Self::Dimension => "dimension",
+            Self::Unit => "unit",
+            Self::Const => "const",
+            Self::Func => "func",
+            Self::Input => "input",
+            Self::Output => "output",
+        }
+    }
+}
+
+/// Node in a compile-time static dependency graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticDependencyNode {
+    /// Canonical node identifier (e.g. `Order.total`, `Order#positive`).
+    pub id: String,
+    /// Declaring module identifier.
+    pub module: String,
+    /// Node category.
+    pub kind: StaticDependencyNodeKind,
+    /// Member declaration kind when `kind` is [`StaticDependencyNodeKind::Member`].
+    pub member_kind: Option<String>,
+    /// Constraint/diagnostic severity when applicable.
+    pub severity: Option<IrSeverity>,
+}
+
+/// Directed edge in a compile-time static dependency graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticDependencyEdge {
+    /// Source node identifier.
+    pub from: String,
+    /// Target node identifier.
+    pub to: String,
+    /// Edge relation kind.
+    pub via: DependencyEdgeKind,
+}
+
+/// Compile-time bidirectional dependency graph across declarations, members, assertions, and refs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticDependencyGraph {
+    /// Sorted static nodes.
+    pub nodes: Vec<StaticDependencyNode>,
+    /// Sorted directed dependency edges.
+    pub edges: Vec<StaticDependencyEdge>,
+    /// Sorted direct upstream dependencies per node identifier.
+    pub forward: BTreeMap<String, Vec<String>>,
+    /// Sorted direct downstream dependents per node identifier.
+    pub reverse: BTreeMap<String, Vec<String>>,
+    /// Sorted transitive upstream closure per node identifier.
+    pub forward_transitive: BTreeMap<String, Vec<String>>,
+    /// Sorted transitive downstream impact closure per node identifier.
+    pub reverse_transitive: BTreeMap<String, Vec<String>>,
+}
+
+/// Optional root-stripping descriptor used by single-schema compilers (`__value` -> `$`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StripRootSpec {
+    /// Generated wrapper record type name replaced by `$root`.
+    pub type_name: Option<String>,
+    /// Generated synthetic input name hidden from static dependency graphs.
+    pub input_name: Option<String>,
+}
+
+/// Query options for [`CompiledModel::deps_of`] and [`CompiledModel::dependents_of`].
+#[derive(Debug, Clone, Default)]
+pub struct DependencyQueryOptions {
+    /// Return full transitive closure instead of direct neighbors only.
+    pub transitive: bool,
+    /// Optional synthetic wrapper stripping configuration.
+    pub strip_root: Option<StripRootSpec>,
+}
+
+/// Runtime record instance entry recorded during traced evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeInstanceNode {
+    /// Normalized canonical instance path.
+    pub path: String,
+    /// Optional resolved record type name.
+    pub type_name: Option<String>,
+    /// Normalized parent instance path when nested.
+    pub parent: Option<String>,
+}
+
+/// Resolved runtime reference edge recorded during traced evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeRefEdge {
+    /// Source instance path.
+    pub from: String,
+    /// Source member name.
+    pub member: String,
+    /// Exact slot path (including array indices or map keys) holding the `ref<T>`.
+    pub slot_path: String,
+    /// Normalized canonical target path.
+    pub to: String,
+    /// Optional target instance type name.
+    pub target_type: Option<String>,
+}
+
+/// Per-constraint runtime status and read set recorded during traced validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeConstraintStatus {
+    /// Constraint execution key (`assert:<inst>#<name>`).
+    pub id: String,
+    /// Normalized record instance path.
+    pub instance: String,
+    /// Optional record type name.
+    pub type_name: Option<String>,
+    /// Constraint name.
+    pub name: String,
+    /// Configured severity (`error`, `warn`, or `info`).
+    pub severity: IrSeverity,
+    /// Execution outcome (`passed`, `failed`, or `skipped`).
+    pub status: String,
+    /// Normalized sorted dependency keys read by the constraint and its `when` guards.
+    pub reads: Vec<String>,
+}
+
+/// Options controlling [`CompiledModel::trace_dependencies`].
+#[derive(Debug, Clone, Default)]
+pub struct TraceOptions {
+    /// Synthetic root name stripped to `$` in trace keys and issue paths.
+    pub strip_root: Option<String>,
+    /// Optional explicit list of output root names (`None` serializes all exported entry outputs).
+    pub outputs: Option<Vec<String>>,
+}
+
+/// Runtime instance, reference, constraint, and forward/reverse read-graph trace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuntimeDependencyTrace {
+    /// `true` when zero error diagnostics occurred.
+    pub ok: bool,
+    /// Optional typed/decoded root value when attached by a schema wrapper.
+    pub value: Option<CoreValue>,
+    /// Serialized output JSON documents when evaluation succeeded.
+    pub outputs_json: Option<IndexMap<String, String>>,
+    /// Decoded lossless output values when evaluation succeeded.
+    pub outputs_value: Option<IndexMap<String, CoreValue>>,
+    /// Normalized Stage 2 diagnostic issues.
+    pub issues: Vec<SchemaIssue>,
+    /// Registered record instances sorted by normalized path.
+    pub instances: Vec<RuntimeInstanceNode>,
+    /// Sorted normalized instance paths grouped by record type name.
+    pub instances_by_type: BTreeMap<String, Vec<String>>,
+    /// Resolved `ref<T>` edges sorted by `(from, slot_path, to)`.
+    pub refs: Vec<RuntimeRefEdge>,
+    /// Outbound reference edges grouped by source instance path.
+    pub outbound_refs: BTreeMap<String, Vec<RuntimeRefEdge>>,
+    /// Inbound reference edges grouped by target path.
+    pub inbound_refs: BTreeMap<String, Vec<RuntimeRefEdge>>,
+    /// Per-constraint execution status and read sets sorted by `id`.
+    pub constraints: Vec<RuntimeConstraintStatus>,
+    /// Runtime forward dependency map (`node -> sorted direct reads`).
+    pub forward: BTreeMap<String, Vec<String>>,
+    /// Runtime reverse dependency map (`dependency -> sorted direct dependents`).
+    pub reverse: BTreeMap<String, Vec<String>>,
+    /// Transitive forward dependency closure.
+    pub forward_transitive: BTreeMap<String, Vec<String>>,
+    /// Transitive reverse impact closure.
+    pub reverse_transitive: BTreeMap<String, Vec<String>>,
+}
+
+/// Normalize an engine/diagnostic path string (optionally stripping a synthetic root to `$`).
+pub fn normalize_trace_path(raw_path: &str, strip_root: Option<&str>) -> String {
+    if raw_path.is_empty() {
+        return String::new();
+    }
+    match parse_path(raw_path, "$") {
+        Ok(segs) => path_str(&segs, strip_root),
+        Err(_) => raw_path.to_string(),
+    }
+}
+
+/// Extract normalized path segments from a raw path string (optionally stripping a synthetic root).
+pub fn normalize_path_segments(raw_path: &str, strip_root: Option<&str>) -> Vec<PathSeg> {
+    if raw_path.is_empty() {
+        return Vec::new();
+    }
+    match parse_path(raw_path, "$") {
+        Ok(segs) => {
+            let strip = strip_root
+                .and_then(|sr| segs.first().map(|s| seg_text(s) == sr))
+                .unwrap_or(false)
+                || raw_path.starts_with('$');
+            let tail = if strip { &segs[1..] } else { &segs[..] };
+            tail.iter()
+                .map(|s| match s {
+                    Seg::Idx(i) => PathSeg::Index(*i),
+                    Seg::Name(n) | Seg::Key(n) => PathSeg::Key(n.to_string()),
+                })
+                .collect()
+        }
+        Err(_) => vec![PathSeg::Key(raw_path.to_string())],
+    }
+}
+
+/// Convert a [`CoreDiagnostic`] into a normalized Stage 2 [`SchemaIssue`].
+pub fn core_diag_to_schema_issue(diag: &CoreDiagnostic, strip_root: Option<&str>) -> SchemaIssue {
+    let decl_path = normalize_trace_path(&diag.path, strip_root);
+    SchemaIssue {
+        code: diag.code.clone(),
+        id: diag.id.clone(),
+        severity: diag.severity,
+        message: diag.message.clone(),
+        path: normalize_path_segments(&diag.path, strip_root),
+        decl_path,
+    }
+}
+
+#[derive(Clone)]
+enum StaticShape {
+    Rec(String),
+    Ref(Box<StaticShape>),
+    Arr(Box<StaticShape>),
+    Map(Box<StaticShape>),
+    Union(Vec<StaticShape>),
+    Unknown,
+}
+
+fn elem_shape_of(shape: &StaticShape) -> StaticShape {
+    match shape {
+        StaticShape::Arr(e) => (**e).clone(),
+        StaticShape::Map(v) => (**v).clone(),
+        StaticShape::Ref(t) => elem_shape_of(t),
+        StaticShape::Union(arms) => {
+            let concrete: Vec<StaticShape> = arms
+                .iter()
+                .map(elem_shape_of)
+                .filter(|s| !matches!(s, StaticShape::Unknown))
+                .collect();
+            match concrete.len() {
+                0 => StaticShape::Unknown,
+                1 => concrete.into_iter().next().unwrap(),
+                _ => StaticShape::Union(concrete),
+            }
+        }
+        _ => StaticShape::Unknown,
+    }
+}
+
+fn compute_transitive_map(
+    keys: &[String],
+    direct: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for start in keys {
+        let mut visited = BTreeSet::new();
+        let mut stack: Vec<String> = direct.get(start).cloned().unwrap_or_default();
+        while let Some(cur) = stack.pop() {
+            if cur == *start || !visited.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(nexts) = direct.get(&cur) {
+                for nxt in nexts {
+                    if !visited.contains(nxt) {
+                        stack.push(nxt.clone());
+                    }
+                }
+            }
+        }
+        out.insert(start.clone(), visited.into_iter().collect());
+    }
+    out
+}
+
+fn is_higher_order_array_method(name: &str) -> bool {
+    matches!(
+        name,
+        "map"
+            | "flatMap"
+            | "filter"
+            | "all"
+            | "any"
+            | "sortBy"
+            | "countBy"
+            | "uniqueBy"
+            | "partition"
+            | "find"
+            | "first"
+            | "fold"
+            | "reduce"
+    )
+}
+
+fn std_call_path(fn_expr: &IrExpr) -> Option<Vec<&str>> {
+    match fn_expr {
+        IrExpr::Name(n) if n == "std" => Some(vec!["std"]),
+        IrExpr::Member { x, name, safe } if !*safe => {
+            let mut base = std_call_path(x)?;
+            base.push(name.as_str());
+            Some(base)
+        }
+        _ => None,
+    }
+}
+
+struct ScopeNames<'a> {
+    mod_id: &'a str,
+    type_params: HashSet<String>,
+    record_type: Option<String>,
+    locals: HashMap<String, StaticShape>,
+}
+
+struct StaticDepBuilder<'a> {
+    envelope: &'a IrEnvelope,
+    strip_root: Option<&'a StripRootSpec>,
+    mod_env_by_id: HashMap<String, &'a Rc<Module>>,
+    diag_sev: HashMap<String, IrSeverity>,
+    dim_decls: HashMap<String, String>,
+    unit_decls: HashMap<String, String>,
+    type_decls_global: HashMap<String, (&'a str, &'a IrDecl)>,
+    func_decls_global: HashMap<String, &'a IrDecl>,
+    const_decls_global: HashMap<String, &'a IrDecl>,
+    diag_decls_global: HashSet<String>,
+    rec_member_decls: HashMap<String, HashMap<String, &'a IrMember>>,
+    parent_recs: HashMap<String, BTreeSet<String>>,
+    single_roots: Vec<String>,
+    nodes_map: BTreeMap<String, StaticDependencyNode>,
+    edge_map: BTreeSet<(String, String, DependencyEdgeKind)>,
+    member_shape_cache: HashMap<String, StaticShape>,
+    member_shape_visiting: HashSet<String>,
+}
+
+impl<'a> StaticDepBuilder<'a> {
+    fn add_node(&mut self, node: StaticDependencyNode) {
+        self.nodes_map.entry(node.id.clone()).or_insert(node);
+    }
+
+    fn add_edge(&mut self, from: &str, to: &str, via: DependencyEdgeKind) {
+        if !from.is_empty() && !to.is_empty() && from != to {
+            self.edge_map
+                .insert((from.to_string(), to.to_string(), via));
+        }
+    }
+
+    fn rename_type(&self, name: &str) -> String {
+        if let Some(sr) = self.strip_root {
+            if sr.type_name.as_deref() == Some(name) {
+                return "$root".to_string();
+            }
+        }
+        name.to_string()
+    }
+
+    fn type_node_id(&self, name: &str) -> String {
+        format!("type:{}", self.rename_type(name))
+    }
+
+    fn ensure_dimension_node(&mut self, dim: &str, fallback_mod: &str) -> String {
+        let id = format!("dimension:{dim}");
+        let module = self
+            .dim_decls
+            .get(dim)
+            .map(String::as_str)
+            .unwrap_or(fallback_mod)
+            .to_string();
+        self.add_node(StaticDependencyNode {
+            id: id.clone(),
+            module,
+            kind: StaticDependencyNodeKind::Dimension,
+            member_kind: None,
+            severity: None,
+        });
+        id
+    }
+
+    fn ensure_unit_node(&mut self, unit: &str, fallback_mod: &str) -> String {
+        let id = format!("unit:{unit}");
+        let module = self
+            .unit_decls
+            .get(unit)
+            .map(String::as_str)
+            .unwrap_or(fallback_mod)
+            .to_string();
+        self.add_node(StaticDependencyNode {
+            id: id.clone(),
+            module,
+            kind: StaticDependencyNodeKind::Unit,
+            member_kind: None,
+            severity: None,
+        });
+        id
+    }
+
+    fn collect_record_members_of_type(
+        &self,
+        ty: &'a IrType,
+        visited: &mut HashSet<String>,
+        out: &mut HashMap<String, &'a IrMember>,
+    ) {
+        fn collect_list<'m>(list: &'m [IrMember], out: &mut HashMap<String, &'m IrMember>) {
+            for mem in list {
+                match &mem.body {
+                    IrMemberBody::Required { name, .. }
+                    | IrMemberBody::Optional { name, .. }
+                    | IrMemberBody::Defaulted { name, .. }
+                    | IrMemberBody::Derived { name, .. }
+                    | IrMemberBody::Hidden { name, .. } => {
+                        out.insert(name.clone(), mem);
+                    }
+                    IrMemberBody::When { body, .. } => collect_list(body, out),
+                    IrMemberBody::Context { .. } | IrMemberBody::Assert { .. } => {}
+                }
+            }
+        }
+        match ty {
+            IrType::Record { members, .. } => collect_list(members, out),
+            IrType::Named { name, ext, .. } => {
+                if let Some(ex) = ext {
+                    if let IrType::Record { members, .. } = &**ex {
+                        if !visited.contains(name) {
+                            if let Some((_, base_decl)) = self.type_decls_global.get(name) {
+                                visited.insert(name.clone());
+                                if let IrDeclBody::Type { ty: base_ty, .. } = &base_decl.body {
+                                    self.collect_record_members_of_type(base_ty, visited, out);
+                                }
+                            }
+                        }
+                        collect_list(members, out);
+                    }
+                } else if !visited.contains(name) {
+                    if let Some((_, base_decl)) = self.type_decls_global.get(name) {
+                        visited.insert(name.clone());
+                        if let IrDeclBody::Type { ty: base_ty, .. } = &base_decl.body {
+                            self.collect_record_members_of_type(base_ty, visited, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn shape_of_type(&self, ty: &IrType, params: &HashSet<String>) -> StaticShape {
+        match ty {
+            IrType::Named {
+                name, args, ext, ..
+            } => {
+                if params.contains(name) {
+                    return StaticShape::Unknown;
+                }
+                if name == "ref" && args.len() == 1 {
+                    return StaticShape::Ref(Box::new(self.shape_of_type(&args[0], params)));
+                }
+                if name == "quantity" {
+                    return StaticShape::Unknown;
+                }
+                if ext
+                    .as_ref()
+                    .is_some_and(|e| matches!(&**e, IrType::Record { .. }))
+                {
+                    return StaticShape::Rec(name.clone());
+                }
+                let Some((_, td)) = self.type_decls_global.get(name) else {
+                    return StaticShape::Unknown;
+                };
+                let IrDeclBody::Type {
+                    params: td_params,
+                    ty: td_ty,
+                    ..
+                } = &td.body
+                else {
+                    return StaticShape::Unknown;
+                };
+                if matches!(td_ty, IrType::Record { .. })
+                    || matches!(td_ty, IrType::Named { ext: Some(_), .. })
+                {
+                    return StaticShape::Rec(name.clone());
+                }
+                let mut next_params = params.clone();
+                for p in td_params {
+                    next_params.insert(p.name.clone());
+                }
+                self.shape_of_type(td_ty, &next_params)
+            }
+            IrType::Array { elem, .. } => {
+                StaticShape::Arr(Box::new(self.shape_of_type(elem, params)))
+            }
+            IrType::Map { val, .. } => StaticShape::Map(Box::new(self.shape_of_type(val, params))),
+            IrType::Union(arms) => {
+                let concrete: Vec<StaticShape> = arms
+                    .iter()
+                    .map(|a| self.shape_of_type(a, params))
+                    .filter(|s| !matches!(s, StaticShape::Unknown))
+                    .collect();
+                match concrete.len() {
+                    0 => StaticShape::Unknown,
+                    1 => concrete.into_iter().next().unwrap(),
+                    _ => StaticShape::Union(concrete),
+                }
+            }
+            IrType::Isect(arms) => {
+                for a in arms {
+                    let s = self.shape_of_type(a, params);
+                    if !matches!(s, StaticShape::Unknown) {
+                        return s;
+                    }
+                }
+                StaticShape::Unknown
+            }
+            _ => StaticShape::Unknown,
+        }
+    }
+
+    fn member_owner_type(&self, rec_name: &str, member_name: &str) -> String {
+        fn has_own(list: &[IrMember], member_name: &str) -> bool {
+            list.iter().any(|mem| match &mem.body {
+                IrMemberBody::When { body, .. } => has_own(body, member_name),
+                IrMemberBody::Required { name, .. }
+                | IrMemberBody::Optional { name, .. }
+                | IrMemberBody::Defaulted { name, .. }
+                | IrMemberBody::Derived { name, .. }
+                | IrMemberBody::Hidden { name, .. } => name == member_name,
+                IrMemberBody::Context { .. } | IrMemberBody::Assert { .. } => false,
+            })
+        }
+        let Some((_, td)) = self.type_decls_global.get(rec_name) else {
+            return self.rename_type(rec_name);
+        };
+        let IrDeclBody::Type { ty, .. } = &td.body else {
+            return self.rename_type(rec_name);
+        };
+        let own_list: &[IrMember] = match ty {
+            IrType::Record { members, .. } => members,
+            IrType::Named { ext: Some(ex), .. } => match &**ex {
+                IrType::Record { members, .. } => members,
+                _ => &[],
+            },
+            _ => &[],
+        };
+        if has_own(own_list, member_name) {
+            return self.rename_type(rec_name);
+        }
+        if let IrType::Named {
+            name,
+            ext: Some(ex),
+            ..
+        } = ty
+        {
+            if matches!(&**ex, IrType::Record { .. }) {
+                return self.member_owner_type(name, member_name);
+            }
+        }
+        self.rename_type(rec_name)
+    }
+
+    fn resolve_const_bound(&mut self, bound: Option<&IrBound>, from_id: &str, mod_id: &str) {
+        let Some(IrBound::Const(name)) = bound else {
+            return;
+        };
+        if self.const_decls_global.contains_key(name) {
+            self.add_edge(from_id, &format!("const:{name}"), DependencyEdgeKind::Bound);
+        } else if let Some(lm) = self.mod_env_by_id.get(mod_id) {
+            let imp_name = lm.env.imports.borrow().get(name).map(|e| e.name.clone());
+            if let Some(iname) = imp_name {
+                if self.const_decls_global.contains_key(&iname) {
+                    self.add_edge(
+                        from_id,
+                        &format!("const:{iname}"),
+                        DependencyEdgeKind::Bound,
+                    );
+                }
+            }
+        }
+    }
+
+    fn walk_type_edges(
+        &mut self,
+        ty: &IrType,
+        from_id: &str,
+        sc: &ScopeNames<'a>,
+        via_kind: DependencyEdgeKind,
+    ) {
+        match ty {
+            IrType::Range { lo, hi, .. } => {
+                self.resolve_const_bound(Some(lo), from_id, sc.mod_id);
+                self.resolve_const_bound(Some(hi), from_id, sc.mod_id);
+            }
+            IrType::Array { elem, lo, hi, .. } => {
+                self.resolve_const_bound(lo.as_ref(), from_id, sc.mod_id);
+                self.resolve_const_bound(hi.as_ref(), from_id, sc.mod_id);
+                self.walk_type_edges(elem, from_id, sc, via_kind);
+            }
+            IrType::Map { key, val } => {
+                self.walk_type_edges(key, from_id, sc, via_kind);
+                self.walk_type_edges(val, from_id, sc, via_kind);
+            }
+            IrType::Union(arms) | IrType::Isect(arms) => {
+                for a in arms {
+                    self.walk_type_edges(a, from_id, sc, via_kind);
+                }
+            }
+            IrType::Func { params, ret } => {
+                for p in params {
+                    self.walk_type_edges(p, from_id, sc, via_kind);
+                }
+                self.walk_type_edges(ret, from_id, sc, via_kind);
+            }
+            IrType::Record { members, .. } => {
+                for mem in members {
+                    let mty = match &mem.body {
+                        IrMemberBody::Required { ty, .. }
+                        | IrMemberBody::Optional { ty, .. }
+                        | IrMemberBody::Defaulted { ty, .. } => Some(ty),
+                        IrMemberBody::Derived { ty, .. } | IrMemberBody::Hidden { ty, .. } => {
+                            ty.as_ref()
+                        }
+                        _ => None,
+                    };
+                    if let Some(t) = mty {
+                        self.walk_type_edges(t, from_id, sc, via_kind);
+                    }
+                }
+            }
+            IrType::Named {
+                name,
+                args,
+                preds,
+                ext,
+            } => {
+                if sc.type_params.contains(name) {
+                    return;
+                }
+                if name == "ref" {
+                    for a in args {
+                        self.walk_type_edges(a, from_id, sc, DependencyEdgeKind::Ref);
+                    }
+                } else if name == "quantity" {
+                    if let Some(IrType::Named { name: dim_name, .. }) = args.first() {
+                        let dim_id = self.ensure_dimension_node(dim_name, sc.mod_id);
+                        self.add_edge(from_id, &dim_id, DependencyEdgeKind::Bound);
+                    }
+                } else {
+                    if self.type_decls_global.contains_key(name) {
+                        let tid = self.type_node_id(name);
+                        self.add_edge(from_id, &tid, via_kind);
+                    } else if let Some(lm) = self.mod_env_by_id.get(sc.mod_id) {
+                        let imp_name = lm.env.imports.borrow().get(name).map(|e| e.name.clone());
+                        if let Some(iname) = imp_name {
+                            if self.type_decls_global.contains_key(&iname) {
+                                let tid = self.type_node_id(&iname);
+                                self.add_edge(from_id, &tid, via_kind);
+                            }
+                        }
+                    }
+                    for a in args {
+                        self.walk_type_edges(a, from_id, sc, via_kind);
+                    }
+                }
+                for p in preds {
+                    self.walk_expr(p, from_id, sc, DependencyEdgeKind::Member);
+                }
+                if let Some(ex) = ext {
+                    self.walk_type_edges(ex, from_id, sc, via_kind);
+                }
+            }
+            IrType::Prim(_) | IrType::Lit(_) | IrType::Pattern(_) => {}
+        }
+    }
+
+    fn get_member_shape(
+        &mut self,
+        rec_name: &str,
+        mem_name: &str,
+        sc: &ScopeNames<'a>,
+    ) -> StaticShape {
+        let key = format!("{rec_name}.{mem_name}");
+        if let Some(hit) = self.member_shape_cache.get(&key) {
+            return hit.clone();
+        }
+        let Some(&mem) = self
+            .rec_member_decls
+            .get(rec_name)
+            .and_then(|m| m.get(mem_name))
+        else {
+            return StaticShape::Unknown;
+        };
+        let (mty, mexpr) = match &mem.body {
+            IrMemberBody::Required { ty, .. } | IrMemberBody::Optional { ty, .. } => {
+                (Some(ty), None)
+            }
+            IrMemberBody::Defaulted { ty, expr, .. } => (Some(ty), Some(expr)),
+            IrMemberBody::Derived { ty, expr, .. } | IrMemberBody::Hidden { ty, expr, .. } => {
+                (ty.as_ref(), Some(expr))
+            }
+            _ => (None, None),
+        };
+        if let Some(ty) = mty {
+            let sh = self.shape_of_type(ty, &sc.type_params);
+            self.member_shape_cache.insert(key, sh.clone());
+            return sh;
+        }
+        if let Some(expr) = mexpr {
+            if !self.member_shape_visiting.contains(&key) {
+                self.member_shape_visiting.insert(key.clone());
+                let sub_sc = ScopeNames {
+                    mod_id: sc.mod_id,
+                    type_params: sc.type_params.clone(),
+                    record_type: Some(rec_name.to_string()),
+                    locals: HashMap::new(),
+                };
+                let sh = self.walk_expr(expr, "", &sub_sc, DependencyEdgeKind::Member);
+                self.member_shape_visiting.remove(&key);
+                self.member_shape_cache.insert(key, sh.clone());
+                return sh;
+            }
+        }
+        StaticShape::Unknown
+    }
+
+    fn emit_member_read(
+        &mut self,
+        from_id: &str,
+        target_shape: &StaticShape,
+        member_name: &str,
+        sc: &ScopeNames<'a>,
+        through_ref: bool,
+        member_via: DependencyEdgeKind,
+    ) -> StaticShape {
+        let via = if member_via == DependencyEdgeKind::When {
+            DependencyEdgeKind::When
+        } else if through_ref {
+            DependencyEdgeKind::Ref
+        } else {
+            member_via
+        };
+        match target_shape {
+            StaticShape::Ref(inner) => {
+                self.emit_member_read(from_id, inner, member_name, sc, true, member_via)
+            }
+            StaticShape::Rec(rname) => {
+                if self
+                    .rec_member_decls
+                    .get(rname)
+                    .is_some_and(|m| m.contains_key(member_name))
+                {
+                    if !from_id.is_empty() {
+                        let owner = self.member_owner_type(rname, member_name);
+                        self.add_edge(from_id, &format!("{owner}.{member_name}"), via);
+                    }
+                    self.get_member_shape(rname, member_name, sc)
+                } else {
+                    StaticShape::Unknown
+                }
+            }
+            StaticShape::Union(arms) => {
+                let concrete: Vec<StaticShape> = arms
+                    .iter()
+                    .map(|a| {
+                        self.emit_member_read(from_id, a, member_name, sc, through_ref, member_via)
+                    })
+                    .filter(|s| !matches!(s, StaticShape::Unknown))
+                    .collect();
+                match concrete.len() {
+                    0 => StaticShape::Unknown,
+                    1 => concrete.into_iter().next().unwrap(),
+                    _ => StaticShape::Union(concrete),
+                }
+            }
+            _ => StaticShape::Unknown,
+        }
+    }
+
+    fn walk_expr(
+        &mut self,
+        expr: &IrExpr,
+        from_id: &str,
+        sc: &ScopeNames<'a>,
+        member_via: DependencyEdgeKind,
+    ) -> StaticShape {
+        match expr {
+            IrExpr::Lit(_) | IrExpr::Pattern(_) => StaticShape::Unknown,
+            IrExpr::Quantity { unit, .. } => {
+                if !from_id.is_empty() && self.unit_decls.contains_key(unit) {
+                    let uid = self.ensure_unit_node(unit, sc.mod_id);
+                    self.add_edge(from_id, &uid, DependencyEdgeKind::Bound);
+                }
+                StaticShape::Unknown
+            }
+            IrExpr::Template(parts) => {
+                for p in parts {
+                    if let IrTemplatePart::Expr(ex) = p {
+                        self.walk_expr(ex, from_id, sc, member_via);
+                    }
+                }
+                StaticShape::Unknown
+            }
+            IrExpr::Name(name) => {
+                if name == "std" {
+                    return StaticShape::Unknown;
+                }
+                if let Some(sh) = sc.locals.get(name) {
+                    return sh.clone();
+                }
+                if let Some(rtype) = &sc.record_type {
+                    if self
+                        .rec_member_decls
+                        .get(rtype)
+                        .is_some_and(|m| m.contains_key(name))
+                    {
+                        if !from_id.is_empty() {
+                            let owner = self.member_owner_type(rtype, name);
+                            self.add_edge(from_id, &format!("{owner}.{name}"), member_via);
+                        }
+                        return self.get_member_shape(rtype, name, sc);
+                    }
+                }
+                let imp_name = self
+                    .mod_env_by_id
+                    .get(sc.mod_id)
+                    .and_then(|lm| lm.env.imports.borrow().get(name).map(|e| e.name.clone()));
+                let resolved_name = imp_name.as_deref().unwrap_or(name.as_str());
+                if let Some(cdecl) = self.const_decls_global.get(resolved_name).copied() {
+                    if !from_id.is_empty() {
+                        let via = if member_via == DependencyEdgeKind::When {
+                            DependencyEdgeKind::When
+                        } else {
+                            DependencyEdgeKind::Const
+                        };
+                        self.add_edge(from_id, &format!("const:{resolved_name}"), via);
+                    }
+                    if let IrDeclBody::Const { ty: Some(t), .. } = &cdecl.body {
+                        return self.shape_of_type(t, &HashSet::new());
+                    }
+                    return StaticShape::Unknown;
+                }
+                if let Some(fdecl) = self.func_decls_global.get(resolved_name).copied() {
+                    if !from_id.is_empty() {
+                        let via = if member_via == DependencyEdgeKind::When {
+                            DependencyEdgeKind::When
+                        } else {
+                            DependencyEdgeKind::Func
+                        };
+                        self.add_edge(from_id, &format!("func:{resolved_name}"), via);
+                    }
+                    if let IrDeclBody::Func { ret: Some(r), .. } = &fdecl.body {
+                        return self.shape_of_type(r, &HashSet::new());
+                    }
+                    return StaticShape::Unknown;
+                }
+                let has_input = self
+                    .mod_env_by_id
+                    .get(sc.mod_id)
+                    .is_some_and(|lm| lm.env.inputs.borrow().contains_key(resolved_name))
+                    || self.envelope.modules.iter().any(|m| {
+                        m.declarations.iter().any(|d| {
+                            matches!(&d.body, IrDeclBody::Input { name: n, .. } if n == resolved_name)
+                        })
+                    });
+                if has_input {
+                    if !from_id.is_empty()
+                        && self.strip_root.and_then(|sr| sr.input_name.as_deref())
+                            != Some(resolved_name)
+                    {
+                        let via = if member_via == DependencyEdgeKind::When {
+                            DependencyEdgeKind::When
+                        } else {
+                            DependencyEdgeKind::Root
+                        };
+                        self.add_edge(from_id, &format!("input:{resolved_name}"), via);
+                    }
+                    for m in &self.envelope.modules {
+                        for d in &m.declarations {
+                            if let IrDeclBody::Input { name: n, ty, .. } = &d.body {
+                                if n == resolved_name {
+                                    return self.shape_of_type(ty, &HashSet::new());
+                                }
+                            }
+                        }
+                    }
+                }
+                for m in &self.envelope.modules {
+                    for d in &m.declarations {
+                        if let IrDeclBody::Output { name: n, ty, .. } = &d.body {
+                            if n == resolved_name {
+                                if !from_id.is_empty() {
+                                    let via = if member_via == DependencyEdgeKind::When {
+                                        DependencyEdgeKind::When
+                                    } else {
+                                        DependencyEdgeKind::Root
+                                    };
+                                    self.add_edge(from_id, &format!("output:{resolved_name}"), via);
+                                }
+                                return self.shape_of_type(ty, &HashSet::new());
+                            }
+                        }
+                    }
+                }
+                StaticShape::Unknown
+            }
+            IrExpr::Ctx(name) => {
+                let via = if member_via == DependencyEdgeKind::When {
+                    DependencyEdgeKind::When
+                } else {
+                    DependencyEdgeKind::Context
+                };
+                if name == "$this" {
+                    if let Some(rtype) = &sc.record_type {
+                        if !from_id.is_empty() {
+                            let tid = self.type_node_id(rtype);
+                            self.add_edge(from_id, &tid, via);
+                        }
+                        return StaticShape::Rec(rtype.clone());
+                    }
+                }
+                if name == "$parent" {
+                    if let Some(rtype) = &sc.record_type {
+                        let parents: Vec<String> = self
+                            .parent_recs
+                            .get(rtype)
+                            .map(|s| s.iter().cloned().collect())
+                            .unwrap_or_default();
+                        if parents.len() == 1 {
+                            if !from_id.is_empty() {
+                                let tid = self.type_node_id(&parents[0]);
+                                self.add_edge(from_id, &tid, via);
+                            }
+                            return StaticShape::Rec(parents[0].clone());
+                        }
+                        if parents.len() > 1 {
+                            if !from_id.is_empty() {
+                                for p in &parents {
+                                    let tid = self.type_node_id(p);
+                                    self.add_edge(from_id, &tid, via);
+                                }
+                            }
+                            return StaticShape::Union(
+                                parents.into_iter().map(StaticShape::Rec).collect(),
+                            );
+                        }
+                        if !from_id.is_empty() {
+                            let tid = self.type_node_id(rtype);
+                            self.add_edge(from_id, &tid, via);
+                        }
+                        return StaticShape::Unknown;
+                    }
+                }
+                if name == "$root" {
+                    if let Some(tname) = self.strip_root.and_then(|sr| sr.type_name.as_deref()) {
+                        if self.type_decls_global.contains_key(tname) {
+                            if !from_id.is_empty() {
+                                let tid = self.type_node_id(tname);
+                                self.add_edge(from_id, &tid, via);
+                            }
+                            return StaticShape::Rec(tname.to_string());
+                        }
+                    }
+                    if self.single_roots.len() == 1 && !from_id.is_empty() {
+                        let sr_id = self.single_roots[0].clone();
+                        self.add_edge(from_id, &sr_id, via);
+                    }
+                }
+                StaticShape::Unknown
+            }
+            IrExpr::Referrers { ty, member } => {
+                let imp_name = self
+                    .mod_env_by_id
+                    .get(sc.mod_id)
+                    .and_then(|lm| lm.env.imports.borrow().get(ty).map(|e| e.name.clone()));
+                let target_type = imp_name.unwrap_or_else(|| ty.clone());
+                if !from_id.is_empty() {
+                    let via = if member_via == DependencyEdgeKind::When {
+                        DependencyEdgeKind::When
+                    } else {
+                        DependencyEdgeKind::Referrers
+                    };
+                    if self
+                        .rec_member_decls
+                        .get(&target_type)
+                        .is_some_and(|m| m.contains_key(member))
+                    {
+                        let owner = self.member_owner_type(&target_type, member);
+                        self.add_edge(from_id, &format!("{owner}.{member}"), via);
+                    } else if self.type_decls_global.contains_key(&target_type) {
+                        let tid = self.type_node_id(&target_type);
+                        self.add_edge(from_id, &tid, via);
+                    }
+                }
+                StaticShape::Arr(Box::new(StaticShape::Ref(Box::new(StaticShape::Rec(
+                    target_type,
+                )))))
+            }
+            IrExpr::Obj(entries) => {
+                for en in entries {
+                    match en {
+                        IrObjEntry::Kv { val, .. } => {
+                            self.walk_expr(val, from_id, sc, member_via);
+                        }
+                        IrObjEntry::Spread(ex) => {
+                            self.walk_expr(ex, from_id, sc, member_via);
+                        }
+                    }
+                }
+                StaticShape::Unknown
+            }
+            IrExpr::Arr(items) => {
+                let mut concrete = Vec::new();
+                for it in items {
+                    let sh = self.walk_expr(&it.expr, from_id, sc, member_via);
+                    let eff = if it.spread { elem_shape_of(&sh) } else { sh };
+                    if !matches!(eff, StaticShape::Unknown) {
+                        concrete.push(eff);
+                    }
+                }
+                let elem = match concrete.len() {
+                    0 => StaticShape::Unknown,
+                    1 => concrete.into_iter().next().unwrap(),
+                    _ => StaticShape::Union(concrete),
+                };
+                StaticShape::Arr(Box::new(elem))
+            }
+            IrExpr::Comp { head, clauses } => {
+                let mut sc2 = ScopeNames {
+                    mod_id: sc.mod_id,
+                    type_params: sc.type_params.clone(),
+                    record_type: sc.record_type.clone(),
+                    locals: sc.locals.clone(),
+                };
+                for cl in clauses {
+                    let iter_sh = self.walk_expr(&cl.iter, from_id, &sc2, member_via);
+                    sc2.locals.insert(cl.v.clone(), elem_shape_of(&iter_sh));
+                    for f in &cl.filters {
+                        self.walk_expr(f, from_id, &sc2, member_via);
+                    }
+                }
+                let hsh = self.walk_expr(head, from_id, &sc2, member_via);
+                StaticShape::Arr(Box::new(hsh))
+            }
+            IrExpr::MapComp { key, val, clauses } => {
+                let mut sc2 = ScopeNames {
+                    mod_id: sc.mod_id,
+                    type_params: sc.type_params.clone(),
+                    record_type: sc.record_type.clone(),
+                    locals: sc.locals.clone(),
+                };
+                for cl in clauses {
+                    let iter_sh = self.walk_expr(&cl.iter, from_id, &sc2, member_via);
+                    sc2.locals.insert(cl.v.clone(), elem_shape_of(&iter_sh));
+                    for f in &cl.filters {
+                        self.walk_expr(f, from_id, &sc2, member_via);
+                    }
+                }
+                self.walk_expr(key, from_id, &sc2, member_via);
+                let vsh = self.walk_expr(val, from_id, &sc2, member_via);
+                StaticShape::Map(Box::new(vsh))
+            }
+            IrExpr::Bin { op, l, r } => {
+                let ls = self.walk_expr(l, from_id, sc, member_via);
+                self.walk_expr(r, from_id, sc, member_via);
+                if op == "??" {
+                    ls
+                } else {
+                    StaticShape::Unknown
+                }
+            }
+            IrExpr::Un { x, .. } => self.walk_expr(x, from_id, sc, member_via),
+            IrExpr::If { c, t, f } => {
+                self.walk_expr(c, from_id, sc, member_via);
+                let ts = self.walk_expr(t, from_id, sc, member_via);
+                let fs = self.walk_expr(f, from_id, sc, member_via);
+                if matches!(ts, StaticShape::Unknown) {
+                    fs
+                } else {
+                    ts
+                }
+            }
+            IrExpr::Lambda { params, body } => {
+                let mut l2 = sc.locals.clone();
+                for p in params {
+                    l2.insert(p.clone(), StaticShape::Unknown);
+                }
+                let sc2 = ScopeNames {
+                    mod_id: sc.mod_id,
+                    type_params: sc.type_params.clone(),
+                    record_type: sc.record_type.clone(),
+                    locals: l2,
+                };
+                self.walk_expr(body, from_id, &sc2, member_via);
+                StaticShape::Unknown
+            }
+            IrExpr::Call { fun, args } => {
+                let sp = std_call_path(fun);
+                if let Some(parts) = sp {
+                    if parts.len() == 3
+                        && parts[1] == "array"
+                        && is_higher_order_array_method(parts[2])
+                    {
+                        let m_name = parts[2];
+                        let iter_sh = args
+                            .first()
+                            .map(|a| self.walk_expr(a, from_id, sc, member_via))
+                            .unwrap_or(StaticShape::Unknown);
+                        let elem = elem_shape_of(&iter_sh);
+                        if m_name == "fold" || m_name == "reduce" {
+                            if let Some(init) = args.get(1) {
+                                self.walk_expr(init, from_id, sc, member_via);
+                            }
+                            if let Some(cb) = args.get(2) {
+                                if let IrExpr::Lambda { params, body } = cb {
+                                    let mut l2 = sc.locals.clone();
+                                    if let Some(p0) = params.first() {
+                                        l2.insert(p0.clone(), StaticShape::Unknown);
+                                    }
+                                    if let Some(p1) = params.get(1) {
+                                        l2.insert(p1.clone(), elem);
+                                    }
+                                    let sc2 = ScopeNames {
+                                        mod_id: sc.mod_id,
+                                        type_params: sc.type_params.clone(),
+                                        record_type: sc.record_type.clone(),
+                                        locals: l2,
+                                    };
+                                    self.walk_expr(body, from_id, &sc2, member_via);
+                                } else {
+                                    self.walk_expr(cb, from_id, sc, member_via);
+                                }
+                            }
+                            return StaticShape::Unknown;
+                        }
+                        let mut body_shape = StaticShape::Unknown;
+                        if let Some(cb) = args.get(1) {
+                            if let IrExpr::Lambda { params, body } = cb {
+                                let mut l2 = sc.locals.clone();
+                                if let Some(p0) = params.first() {
+                                    l2.insert(p0.clone(), elem.clone());
+                                }
+                                let sc2 = ScopeNames {
+                                    mod_id: sc.mod_id,
+                                    type_params: sc.type_params.clone(),
+                                    record_type: sc.record_type.clone(),
+                                    locals: l2,
+                                };
+                                body_shape = self.walk_expr(body, from_id, &sc2, member_via);
+                            } else {
+                                self.walk_expr(cb, from_id, sc, member_via);
+                            }
+                        }
+                        for extra in args.iter().skip(2) {
+                            self.walk_expr(extra, from_id, sc, member_via);
+                        }
+                        return match m_name {
+                            "filter" | "sortBy" => StaticShape::Arr(Box::new(elem)),
+                            "map" => StaticShape::Arr(Box::new(body_shape)),
+                            "flatMap" => StaticShape::Arr(Box::new(elem_shape_of(&body_shape))),
+                            "find" | "first" => elem,
+                            _ => StaticShape::Unknown,
+                        };
+                    }
+                }
+                self.walk_expr(fun, from_id, sc, member_via);
+                for a in args {
+                    self.walk_expr(a, from_id, sc, member_via);
+                }
+                StaticShape::Unknown
+            }
+            IrExpr::Member { x, name, .. } => {
+                if let IrExpr::Name(ns_name) = &**x {
+                    let exp_name = self.mod_env_by_id.get(sc.mod_id).and_then(|lm| {
+                        lm.env
+                            .namespaces
+                            .borrow()
+                            .get(ns_name)
+                            .and_then(|ns| ns.1.borrow().get(name).map(|exp| exp.name.clone()))
+                    });
+                    if let Some(ename) = exp_name {
+                        if let Some(cdecl) = self.const_decls_global.get(&ename).copied() {
+                            if !from_id.is_empty() {
+                                let via = if member_via == DependencyEdgeKind::When {
+                                    DependencyEdgeKind::When
+                                } else {
+                                    DependencyEdgeKind::Const
+                                };
+                                self.add_edge(from_id, &format!("const:{ename}"), via);
+                            }
+                            if let IrDeclBody::Const { ty: Some(t), .. } = &cdecl.body {
+                                return self.shape_of_type(t, &HashSet::new());
+                            }
+                        }
+                        if let Some(fdecl) = self.func_decls_global.get(&ename).copied() {
+                            if !from_id.is_empty() {
+                                let via = if member_via == DependencyEdgeKind::When {
+                                    DependencyEdgeKind::When
+                                } else {
+                                    DependencyEdgeKind::Func
+                                };
+                                self.add_edge(from_id, &format!("func:{ename}"), via);
+                            }
+                            if let IrDeclBody::Func { ret: Some(r), .. } = &fdecl.body {
+                                return self.shape_of_type(r, &HashSet::new());
+                            }
+                        }
+                        return StaticShape::Unknown;
+                    }
+                }
+                let target = self.walk_expr(x, from_id, sc, member_via);
+                self.emit_member_read(from_id, &target, name, sc, false, member_via)
+            }
+            IrExpr::Index { x, i } => {
+                let target = self.walk_expr(x, from_id, sc, member_via);
+                self.walk_expr(i, from_id, sc, member_via);
+                elem_shape_of(&target)
+            }
+            IrExpr::With { base, patch } => {
+                let b = self.walk_expr(base, from_id, sc, member_via);
+                self.walk_expr(patch, from_id, sc, member_via);
+                b
+            }
+            IrExpr::Match { subject, arms } => {
+                let subj = self.walk_expr(subject, from_id, sc, member_via);
+                let mut concrete = Vec::new();
+                for arm in arms {
+                    let mut arm_var_sh = subj.clone();
+                    if let Some(t) = &arm.ty {
+                        if !from_id.is_empty() {
+                            self.walk_type_edges(t, from_id, sc, DependencyEdgeKind::Type);
+                        }
+                        arm_var_sh = self.shape_of_type(t, &sc.type_params);
+                    }
+                    let mut l2 = sc.locals.clone();
+                    l2.insert(arm.v.clone(), arm_var_sh);
+                    let sc2 = ScopeNames {
+                        mod_id: sc.mod_id,
+                        type_params: sc.type_params.clone(),
+                        record_type: sc.record_type.clone(),
+                        locals: l2,
+                    };
+                    let bsh = self.walk_expr(&arm.body, from_id, &sc2, member_via);
+                    if !matches!(bsh, StaticShape::Unknown) {
+                        concrete.push(bsh);
+                    }
+                }
+                match concrete.len() {
+                    0 => StaticShape::Unknown,
+                    1 => concrete.into_iter().next().unwrap(),
+                    _ => StaticShape::Union(concrete),
+                }
+            }
+        }
+    }
+
+    fn walk_record_decl_members(
+        &mut self,
+        list: &[IrMember],
+        rec_name: &str,
+        sc: &ScopeNames<'a>,
+        guards: &[&IrExpr],
+    ) {
+        let t_label = self.rename_type(rec_name);
+        for mem in list {
+            match &mem.body {
+                IrMemberBody::Required { name, ty } => {
+                    let mem_id = format!("{t_label}.{name}");
+                    self.add_node(StaticDependencyNode {
+                        id: mem_id.clone(),
+                        module: sc.mod_id.to_string(),
+                        kind: StaticDependencyNodeKind::Member,
+                        member_kind: Some("required".into()),
+                        severity: None,
+                    });
+                    for g in guards {
+                        self.walk_expr(g, &mem_id, sc, DependencyEdgeKind::When);
+                    }
+                    self.walk_type_edges(ty, &mem_id, sc, DependencyEdgeKind::Type);
+                }
+                IrMemberBody::Optional { name, ty } => {
+                    let mem_id = format!("{t_label}.{name}");
+                    self.add_node(StaticDependencyNode {
+                        id: mem_id.clone(),
+                        module: sc.mod_id.to_string(),
+                        kind: StaticDependencyNodeKind::Member,
+                        member_kind: Some("optional".into()),
+                        severity: None,
+                    });
+                    for g in guards {
+                        self.walk_expr(g, &mem_id, sc, DependencyEdgeKind::When);
+                    }
+                    self.walk_type_edges(ty, &mem_id, sc, DependencyEdgeKind::Type);
+                }
+                IrMemberBody::Defaulted { name, ty, expr } => {
+                    let mem_id = format!("{t_label}.{name}");
+                    self.add_node(StaticDependencyNode {
+                        id: mem_id.clone(),
+                        module: sc.mod_id.to_string(),
+                        kind: StaticDependencyNodeKind::Member,
+                        member_kind: Some("defaulted".into()),
+                        severity: None,
+                    });
+                    for g in guards {
+                        self.walk_expr(g, &mem_id, sc, DependencyEdgeKind::When);
+                    }
+                    self.walk_type_edges(ty, &mem_id, sc, DependencyEdgeKind::Type);
+                    self.walk_expr(expr, &mem_id, sc, DependencyEdgeKind::Member);
+                }
+                IrMemberBody::Derived { name, ty, expr } => {
+                    let mem_id = format!("{t_label}.{name}");
+                    self.add_node(StaticDependencyNode {
+                        id: mem_id.clone(),
+                        module: sc.mod_id.to_string(),
+                        kind: StaticDependencyNodeKind::Member,
+                        member_kind: Some("derived".into()),
+                        severity: None,
+                    });
+                    for g in guards {
+                        self.walk_expr(g, &mem_id, sc, DependencyEdgeKind::When);
+                    }
+                    if let Some(t) = ty {
+                        self.walk_type_edges(t, &mem_id, sc, DependencyEdgeKind::Type);
+                    }
+                    self.walk_expr(expr, &mem_id, sc, DependencyEdgeKind::Member);
+                }
+                IrMemberBody::Hidden { name, ty, expr } => {
+                    let mem_id = format!("{t_label}.{name}");
+                    self.add_node(StaticDependencyNode {
+                        id: mem_id.clone(),
+                        module: sc.mod_id.to_string(),
+                        kind: StaticDependencyNodeKind::Member,
+                        member_kind: Some("hidden".into()),
+                        severity: None,
+                    });
+                    for g in guards {
+                        self.walk_expr(g, &mem_id, sc, DependencyEdgeKind::When);
+                    }
+                    if let Some(t) = ty {
+                        self.walk_type_edges(t, &mem_id, sc, DependencyEdgeKind::Type);
+                    }
+                    self.walk_expr(expr, &mem_id, sc, DependencyEdgeKind::Member);
+                }
+                IrMemberBody::Assert { name, cond, tail } => {
+                    let sev = match tail {
+                        None => IrSeverity::Error,
+                        Some(IrElseTail::Inline { severity, .. }) => *severity,
+                        Some(IrElseTail::Ref { name: rname, .. }) => self
+                            .diag_sev
+                            .get(rname)
+                            .copied()
+                            .unwrap_or(IrSeverity::Error),
+                    };
+                    let assert_id = format!("{t_label}#{name}");
+                    self.add_node(StaticDependencyNode {
+                        id: assert_id.clone(),
+                        module: sc.mod_id.to_string(),
+                        kind: StaticDependencyNodeKind::Assert,
+                        member_kind: None,
+                        severity: Some(sev),
+                    });
+                    for g in guards {
+                        self.walk_expr(g, &assert_id, sc, DependencyEdgeKind::When);
+                    }
+                    self.walk_expr(cond, &assert_id, sc, DependencyEdgeKind::Member);
+                    match tail {
+                        Some(IrElseTail::Inline { template, .. }) => {
+                            for p in template {
+                                if let IrTemplatePart::Expr(ex) = p {
+                                    self.walk_expr(ex, &assert_id, sc, DependencyEdgeKind::Member);
+                                }
+                            }
+                        }
+                        Some(IrElseTail::Ref { name: rname, args }) => {
+                            if self.diag_decls_global.contains(rname) {
+                                self.add_edge(
+                                    &assert_id,
+                                    &format!("diagnostic:{rname}"),
+                                    DependencyEdgeKind::Diagnostic,
+                                );
+                            }
+                            for a in args {
+                                self.walk_expr(a, &assert_id, sc, DependencyEdgeKind::Member);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                IrMemberBody::When { cond, body } => {
+                    let mut next_guards = guards.to_vec();
+                    next_guards.push(cond);
+                    self.walk_record_decl_members(body, rec_name, sc, &next_guards);
+                }
+                IrMemberBody::Context { .. } => {}
+            }
+        }
+    }
+
+    fn walk_else_tail(&mut self, tail: Option<&IrElseTail>, from_id: &str, sc: &ScopeNames<'a>) {
+        match tail {
+            Some(IrElseTail::Inline { template, .. }) => {
+                for p in template {
+                    if let IrTemplatePart::Expr(ex) = p {
+                        self.walk_expr(ex, from_id, sc, DependencyEdgeKind::Member);
+                    }
+                }
+            }
+            Some(IrElseTail::Ref { name, args }) => {
+                if self.diag_decls_global.contains(name) {
+                    self.add_edge(
+                        from_id,
+                        &format!("diagnostic:{name}"),
+                        DependencyEdgeKind::Diagnostic,
+                    );
+                }
+                for a in args {
+                    self.walk_expr(a, from_id, sc, DependencyEdgeKind::Member);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn build_static_dependency_graph(
+    envelope: &IrEnvelope,
+    linked_modules: &[Rc<Module>],
+    strip_root: Option<&StripRootSpec>,
+) -> StaticDependencyGraph {
+    let mut mod_env_by_id = HashMap::new();
+    for lm in linked_modules {
+        mod_env_by_id.insert(lm.path.to_string_lossy().into_owned(), lm);
+    }
+
+    let mut b = StaticDepBuilder {
+        envelope,
+        strip_root,
+        mod_env_by_id,
+        diag_sev: HashMap::new(),
+        dim_decls: HashMap::new(),
+        unit_decls: HashMap::new(),
+        type_decls_global: HashMap::new(),
+        func_decls_global: HashMap::new(),
+        const_decls_global: HashMap::new(),
+        diag_decls_global: HashSet::new(),
+        rec_member_decls: HashMap::new(),
+        parent_recs: HashMap::new(),
+        single_roots: Vec::new(),
+        nodes_map: BTreeMap::new(),
+        edge_map: BTreeSet::new(),
+        member_shape_cache: HashMap::new(),
+        member_shape_visiting: HashSet::new(),
+    };
+
+    for m in &envelope.modules {
+        for decl in &m.declarations {
+            match &decl.body {
+                IrDeclBody::Diagnostic { name, severity, .. } => {
+                    b.diag_sev.insert(name.clone(), *severity);
+                    b.diag_decls_global.insert(name.clone());
+                    b.add_node(StaticDependencyNode {
+                        id: format!("diagnostic:{name}"),
+                        module: m.id.clone(),
+                        kind: StaticDependencyNodeKind::Diagnostic,
+                        member_kind: None,
+                        severity: Some(*severity),
+                    });
+                }
+                IrDeclBody::Dimension { name, .. } => {
+                    b.dim_decls.insert(name.clone(), m.id.clone());
+                    b.add_node(StaticDependencyNode {
+                        id: format!("dimension:{name}"),
+                        module: m.id.clone(),
+                        kind: StaticDependencyNodeKind::Dimension,
+                        member_kind: None,
+                        severity: None,
+                    });
+                }
+                IrDeclBody::Unit { name, .. } => {
+                    b.unit_decls.insert(name.clone(), m.id.clone());
+                    b.add_node(StaticDependencyNode {
+                        id: format!("unit:{name}"),
+                        module: m.id.clone(),
+                        kind: StaticDependencyNodeKind::Unit,
+                        member_kind: None,
+                        severity: None,
+                    });
+                }
+                IrDeclBody::Const { name, .. } => {
+                    b.const_decls_global.insert(name.clone(), decl);
+                    b.add_node(StaticDependencyNode {
+                        id: format!("const:{name}"),
+                        module: m.id.clone(),
+                        kind: StaticDependencyNodeKind::Const,
+                        member_kind: None,
+                        severity: None,
+                    });
+                }
+                IrDeclBody::Func { name, .. } => {
+                    b.func_decls_global.insert(name.clone(), decl);
+                    b.add_node(StaticDependencyNode {
+                        id: format!("func:{name}"),
+                        module: m.id.clone(),
+                        kind: StaticDependencyNodeKind::Func,
+                        member_kind: None,
+                        severity: None,
+                    });
+                }
+                IrDeclBody::Input { name, .. } => {
+                    if strip_root.and_then(|sr| sr.input_name.as_deref()) != Some(name.as_str()) {
+                        let id = format!("input:{name}");
+                        b.add_node(StaticDependencyNode {
+                            id: id.clone(),
+                            module: m.id.clone(),
+                            kind: StaticDependencyNodeKind::Input,
+                            member_kind: None,
+                            severity: None,
+                        });
+                        b.single_roots.push(id);
+                    }
+                }
+                IrDeclBody::Output { name, .. } => {
+                    let id = format!("output:{name}");
+                    b.add_node(StaticDependencyNode {
+                        id: id.clone(),
+                        module: m.id.clone(),
+                        kind: StaticDependencyNodeKind::Output,
+                        member_kind: None,
+                        severity: None,
+                    });
+                    b.single_roots.push(id);
+                }
+                IrDeclBody::Type { name, .. } => {
+                    b.type_decls_global
+                        .insert(name.clone(), (m.id.as_str(), decl));
+                    let tid = b.type_node_id(name);
+                    b.add_node(StaticDependencyNode {
+                        id: tid,
+                        module: m.id.clone(),
+                        kind: StaticDependencyNodeKind::Type,
+                        member_kind: None,
+                        severity: None,
+                    });
+                }
+                IrDeclBody::Import { .. } | IrDeclBody::ReExport { .. } => {}
+            }
+        }
+    }
+
+    fn register_parent_shape(
+        sh: &StaticShape,
+        owner_name: &str,
+        parent_recs: &mut HashMap<String, BTreeSet<String>>,
+    ) {
+        match sh {
+            StaticShape::Rec(rname) => {
+                parent_recs
+                    .entry(rname.clone())
+                    .or_default()
+                    .insert(owner_name.to_string());
+            }
+            StaticShape::Arr(e) => register_parent_shape(e, owner_name, parent_recs),
+            StaticShape::Map(v) => register_parent_shape(v, owner_name, parent_recs),
+            StaticShape::Union(arms) => {
+                for a in arms {
+                    register_parent_shape(a, owner_name, parent_recs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let type_names: Vec<String> = b.type_decls_global.keys().cloned().collect();
+    for name in type_names {
+        let (_, decl) = b.type_decls_global[&name];
+        let IrDeclBody::Type { ty, .. } = &decl.body else {
+            continue;
+        };
+        let mut members_map = HashMap::new();
+        let mut visited = HashSet::new();
+        b.collect_record_members_of_type(ty, &mut visited, &mut members_map);
+        let is_rec = !members_map.is_empty()
+            || matches!(ty, IrType::Record { .. })
+            || matches!(ty, IrType::Named { ext: Some(ex), .. } if matches!(&**ex, IrType::Record { .. }));
+        if is_rec {
+            for mem in members_map.values() {
+                let mty = match &mem.body {
+                    IrMemberBody::Required { ty, .. }
+                    | IrMemberBody::Optional { ty, .. }
+                    | IrMemberBody::Defaulted { ty, .. } => Some(ty),
+                    IrMemberBody::Derived { ty, .. } | IrMemberBody::Hidden { ty, .. } => {
+                        ty.as_ref()
+                    }
+                    _ => None,
+                };
+                if let Some(t) = mty {
+                    let s = b.shape_of_type(t, &HashSet::new());
+                    register_parent_shape(&s, &name, &mut b.parent_recs);
+                }
+            }
+            b.rec_member_decls.insert(name, members_map);
+        }
+    }
+
+    for m in &envelope.modules {
+        for decl in &m.declarations {
+            match &decl.body {
+                IrDeclBody::Type {
+                    name,
+                    params,
+                    ty,
+                    tail,
+                } => {
+                    let mut t_params = HashSet::new();
+                    for p in params {
+                        t_params.insert(p.name.clone());
+                    }
+                    let t_id = b.type_node_id(name);
+                    let base_sc = ScopeNames {
+                        mod_id: &m.id,
+                        type_params: t_params.clone(),
+                        record_type: Some(name.clone()),
+                        locals: HashMap::new(),
+                    };
+                    match ty {
+                        IrType::Record { members, .. } => {
+                            b.walk_record_decl_members(members, name, &base_sc, &[]);
+                        }
+                        IrType::Named {
+                            name: base_name,
+                            ext: Some(ex),
+                            ..
+                        } if matches!(&**ex, IrType::Record { .. }) => {
+                            if b.type_decls_global.contains_key(base_name) {
+                                let base_id = b.type_node_id(base_name);
+                                b.add_edge(&t_id, &base_id, DependencyEdgeKind::Type);
+                            }
+                            if let IrType::Record { members, .. } = &**ex {
+                                b.walk_record_decl_members(members, name, &base_sc, &[]);
+                            }
+                        }
+                        _ => {
+                            let no_rec_sc = ScopeNames {
+                                mod_id: &m.id,
+                                type_params: t_params,
+                                record_type: None,
+                                locals: HashMap::new(),
+                            };
+                            b.walk_type_edges(ty, &t_id, &no_rec_sc, DependencyEdgeKind::Type);
+                        }
+                    }
+                    b.walk_else_tail(tail.as_ref(), &t_id, &base_sc);
+                }
+                IrDeclBody::Diagnostic {
+                    name,
+                    params,
+                    template,
+                    ..
+                } => {
+                    let d_id = format!("diagnostic:{name}");
+                    let mut locals = HashMap::new();
+                    let empty_sc = ScopeNames {
+                        mod_id: &m.id,
+                        type_params: HashSet::new(),
+                        record_type: None,
+                        locals: HashMap::new(),
+                    };
+                    for p in params {
+                        b.walk_type_edges(&p.ty, &d_id, &empty_sc, DependencyEdgeKind::Type);
+                        locals.insert(p.name.clone(), b.shape_of_type(&p.ty, &HashSet::new()));
+                    }
+                    let sc = ScopeNames {
+                        mod_id: &m.id,
+                        type_params: HashSet::new(),
+                        record_type: None,
+                        locals,
+                    };
+                    for p in template {
+                        if let IrTemplatePart::Expr(ex) = p {
+                            b.walk_expr(ex, &d_id, &sc, DependencyEdgeKind::Member);
+                        }
+                    }
+                }
+                IrDeclBody::Const { name, ty, expr } => {
+                    let c_id = format!("const:{name}");
+                    let sc = ScopeNames {
+                        mod_id: &m.id,
+                        type_params: HashSet::new(),
+                        record_type: None,
+                        locals: HashMap::new(),
+                    };
+                    if let Some(t) = ty {
+                        b.walk_type_edges(t, &c_id, &sc, DependencyEdgeKind::Type);
+                    }
+                    b.walk_expr(expr, &c_id, &sc, DependencyEdgeKind::Member);
+                }
+                IrDeclBody::Func {
+                    name,
+                    params,
+                    ret,
+                    body,
+                } => {
+                    let f_id = format!("func:{name}");
+                    let mut locals = HashMap::new();
+                    let empty_sc = ScopeNames {
+                        mod_id: &m.id,
+                        type_params: HashSet::new(),
+                        record_type: None,
+                        locals: HashMap::new(),
+                    };
+                    for p in params {
+                        b.walk_type_edges(&p.ty, &f_id, &empty_sc, DependencyEdgeKind::Type);
+                        locals.insert(p.name.clone(), b.shape_of_type(&p.ty, &HashSet::new()));
+                    }
+                    if let Some(r) = ret {
+                        b.walk_type_edges(r, &f_id, &empty_sc, DependencyEdgeKind::Type);
+                    }
+                    let sc = ScopeNames {
+                        mod_id: &m.id,
+                        type_params: HashSet::new(),
+                        record_type: None,
+                        locals,
+                    };
+                    b.walk_expr(body, &f_id, &sc, DependencyEdgeKind::Member);
+                }
+                IrDeclBody::Input {
+                    name, ty, fallback, ..
+                } => {
+                    if strip_root.and_then(|sr| sr.input_name.as_deref()) == Some(name.as_str()) {
+                        continue;
+                    }
+                    let i_id = format!("input:{name}");
+                    let sc = ScopeNames {
+                        mod_id: &m.id,
+                        type_params: HashSet::new(),
+                        record_type: None,
+                        locals: HashMap::new(),
+                    };
+                    b.walk_type_edges(ty, &i_id, &sc, DependencyEdgeKind::Type);
+                    if let Some(fb) = fallback {
+                        b.walk_expr(fb, &i_id, &sc, DependencyEdgeKind::Member);
+                    }
+                }
+                IrDeclBody::Output { name, ty, expr } => {
+                    let o_id = format!("output:{name}");
+                    let sc = ScopeNames {
+                        mod_id: &m.id,
+                        type_params: HashSet::new(),
+                        record_type: None,
+                        locals: HashMap::new(),
+                    };
+                    b.walk_type_edges(ty, &o_id, &sc, DependencyEdgeKind::Type);
+                    b.walk_expr(expr, &o_id, &sc, DependencyEdgeKind::Member);
+                }
+                IrDeclBody::Dimension { name, terms } => {
+                    let dim_id = format!("dimension:{name}");
+                    if let Some(ts) = terms {
+                        for term in ts {
+                            let target = b.ensure_dimension_node(&term.name, &m.id);
+                            b.add_edge(&dim_id, &target, DependencyEdgeKind::Bound);
+                        }
+                    }
+                }
+                IrDeclBody::Unit {
+                    name,
+                    dim,
+                    factor,
+                    base,
+                } => {
+                    let u_id = format!("unit:{name}");
+                    if let Some(dname) = dim {
+                        let target = b.ensure_dimension_node(dname, &m.id);
+                        b.add_edge(&u_id, &target, DependencyEdgeKind::Bound);
+                    }
+                    if let Some(bname) = base {
+                        let target = b.ensure_unit_node(bname, &m.id);
+                        b.add_edge(&u_id, &target, DependencyEdgeKind::Bound);
+                    }
+                    if let Some(fac) = factor {
+                        let sc = ScopeNames {
+                            mod_id: &m.id,
+                            type_params: HashSet::new(),
+                            record_type: None,
+                            locals: HashMap::new(),
+                        };
+                        b.walk_expr(fac, &u_id, &sc, DependencyEdgeKind::Member);
+                    }
+                }
+                IrDeclBody::Import { .. } | IrDeclBody::ReExport { .. } => {}
+            }
+        }
+    }
+
+    let nodes: Vec<StaticDependencyNode> = b.nodes_map.into_values().collect();
+    let mut edges: Vec<StaticDependencyEdge> = b
+        .edge_map
+        .into_iter()
+        .map(|(from, to, via)| StaticDependencyEdge { from, to, via })
+        .collect();
+    edges.sort_by(|x, y| {
+        x.from
+            .cmp(&y.from)
+            .then_with(|| x.to.cmp(&y.to))
+            .then_with(|| x.via.as_str().cmp(y.via.as_str()))
+    });
+
+    let mut all_ids = BTreeSet::new();
+    for n in &nodes {
+        all_ids.insert(n.id.clone());
+    }
+    for e in &edges {
+        all_ids.insert(e.from.clone());
+        all_ids.insert(e.to.clone());
+    }
+    let sorted_ids: Vec<String> = all_ids.into_iter().collect();
+    let mut forward_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut reverse_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for id in &sorted_ids {
+        forward_sets.insert(id.clone(), BTreeSet::new());
+        reverse_sets.insert(id.clone(), BTreeSet::new());
+    }
+    for e in &edges {
+        forward_sets.get_mut(&e.from).unwrap().insert(e.to.clone());
+        reverse_sets.get_mut(&e.to).unwrap().insert(e.from.clone());
+    }
+    let forward: BTreeMap<String, Vec<String>> = forward_sets
+        .into_iter()
+        .map(|(k, s)| (k, s.into_iter().collect()))
+        .collect();
+    let reverse: BTreeMap<String, Vec<String>> = reverse_sets
+        .into_iter()
+        .map(|(k, s)| (k, s.into_iter().collect()))
+        .collect();
+    let forward_transitive = compute_transitive_map(&sorted_ids, &forward);
+    let reverse_transitive = compute_transitive_map(&sorted_ids, &reverse);
+
+    StaticDependencyGraph {
+        nodes,
+        edges,
+        forward,
+        reverse,
+        forward_transitive,
+        reverse_transitive,
+    }
+}
+
+fn normalize_engine_node_key(raw_key: &str, strip_root: Option<&str>) -> Option<String> {
+    if raw_key.starts_with("round:") {
+        return None;
+    }
+    if let Some(rest) = raw_key.strip_prefix("snapshot:") {
+        return normalize_engine_node_key(rest, strip_root);
+    }
+    if let Some(body) = raw_key.strip_prefix("const:") {
+        let name = body.split_once('|').map(|(_, r)| r).unwrap_or(body);
+        return Some(format!("const:{name}"));
+    }
+    if let Some(body) = raw_key.strip_prefix("edge:") {
+        let mut parts = body.splitn(3, '|');
+        if let (Some(ty), Some(member), Some(target)) = (parts.next(), parts.next(), parts.next()) {
+            let norm_target = normalize_trace_path(target, strip_root);
+            return Some(format!("edge:{ty}|{member}|{norm_target}"));
+        }
+        return Some(raw_key.to_string());
+    }
+    if let Some(body) = raw_key.strip_prefix("assert:") {
+        if let Some((inst, rest)) = body.split_once('#') {
+            return Some(format!(
+                "assert:{}#{rest}",
+                normalize_trace_path(inst, strip_root)
+            ));
+        }
+        return Some(format!("assert:{}", normalize_trace_path(body, strip_root)));
+    }
+    if let Some(rname) = raw_key.strip_prefix("root:") {
+        let mapped = if strip_root == Some(rname) {
+            "$"
+        } else {
+            rname
+        };
+        return Some(format!("root:{mapped}"));
+    }
+    if let Some(vpath) = raw_key.strip_prefix("value:") {
+        return Some(format!("value:{}", normalize_trace_path(vpath, strip_root)));
+    }
+    Some(normalize_trace_path(raw_key, strip_root))
+}
+
+fn build_runtime_dependency_trace(
+    entry: &Rc<Module>,
+    eng: Option<&Rc<Engine>>,
+    diagnostics: &[CoreDiagnostic],
+    strip_root: Option<&str>,
+) -> RuntimeDependencyTrace {
+    let issues: Vec<SchemaIssue> = diagnostics
+        .iter()
+        .map(|d| core_diag_to_schema_issue(d, strip_root))
+        .collect();
+    let ok = !diagnostics.iter().any(|d| d.severity == IrSeverity::Error);
+    let insts = entry.env.registry_snapshot();
+    let mut inst_by_norm_path: HashMap<String, crate::engine::Inst> = HashMap::new();
+    for inst in &insts {
+        let p = normalize_trace_path(&path_str(&inst.borrow().path, None), strip_root);
+        inst_by_norm_path.insert(p, inst.clone());
+    }
+
+    let mut instances = Vec::with_capacity(insts.len());
+    let mut instances_by_type_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for inst in &insts {
+        let b = inst.borrow();
+        let p = normalize_trace_path(&path_str(&b.path, None), strip_root);
+        let parent = b
+            .parent
+            .as_ref()
+            .map(|par| normalize_trace_path(&path_str(&par.borrow().path, None), strip_root));
+        if let Some(tname) = &b.type_name {
+            instances_by_type_sets
+                .entry(tname.clone())
+                .or_default()
+                .insert(p.clone());
+        }
+        instances.push(RuntimeInstanceNode {
+            path: p,
+            type_name: b.type_name.clone(),
+            parent,
+        });
+    }
+    instances.sort_by(|a, b| a.path.cmp(&b.path));
+    let instances_by_type: BTreeMap<String, Vec<String>> = instances_by_type_sets
+        .into_iter()
+        .map(|(k, s)| (k, s.into_iter().collect()))
+        .collect();
+
+    let mut refs = Vec::new();
+    let mut ref_seen: HashSet<(String, String, String, String)> = HashSet::new();
+    fn collect_ref_value(
+        from_path: &str,
+        member: &str,
+        slot_path: &str,
+        v: &Value,
+        strip_root: Option<&str>,
+        inst_by_norm_path: &HashMap<String, crate::engine::Inst>,
+        ref_seen: &mut HashSet<(String, String, String, String)>,
+        refs: &mut Vec<RuntimeRefEdge>,
+    ) {
+        match v {
+            Value::Ref(segs) => {
+                let to_path = normalize_trace_path(&path_str(segs, None), strip_root);
+                let target_type = inst_by_norm_path
+                    .get(&to_path)
+                    .and_then(|inst| inst.borrow().type_name.clone());
+                let key = (
+                    from_path.to_string(),
+                    member.to_string(),
+                    slot_path.to_string(),
+                    to_path.clone(),
+                );
+                if ref_seen.insert(key) {
+                    refs.push(RuntimeRefEdge {
+                        from: from_path.to_string(),
+                        member: member.to_string(),
+                        slot_path: slot_path.to_string(),
+                        to: to_path,
+                        target_type,
+                    });
+                }
+            }
+            Value::Arr(a) => {
+                for (idx, it) in a.borrow().items.iter().enumerate() {
+                    collect_ref_value(
+                        from_path,
+                        member,
+                        &format!("{slot_path}[{idx}]"),
+                        it,
+                        strip_root,
+                        inst_by_norm_path,
+                        ref_seen,
+                        refs,
+                    );
+                }
+            }
+            Value::Map(m) => {
+                for (k, mv) in &m.borrow().entries {
+                    collect_ref_value(
+                        from_path,
+                        member,
+                        &format!("{slot_path}[{}]", json_str(k)),
+                        mv,
+                        strip_root,
+                        inst_by_norm_path,
+                        ref_seen,
+                        refs,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    for inst in &insts {
+        let b = inst.borrow();
+        let from_path = normalize_trace_path(&path_str(&b.path, None), strip_root);
+        for (member, slot) in &b.slots {
+            if slot.state == SlotState::Ok {
+                collect_ref_value(
+                    &from_path,
+                    member.as_ref(),
+                    &format!("{from_path}.{member}"),
+                    &slot.value,
+                    strip_root,
+                    &inst_by_norm_path,
+                    &mut ref_seen,
+                    &mut refs,
+                );
+            }
+        }
+    }
+    refs.sort_by(|a, b| {
+        a.from
+            .cmp(&b.from)
+            .then_with(|| a.slot_path.cmp(&b.slot_path))
+            .then_with(|| a.to.cmp(&b.to))
+    });
+    let mut outbound_refs: BTreeMap<String, Vec<RuntimeRefEdge>> = BTreeMap::new();
+    let mut inbound_refs: BTreeMap<String, Vec<RuntimeRefEdge>> = BTreeMap::new();
+    for r in &refs {
+        outbound_refs
+            .entry(r.from.clone())
+            .or_default()
+            .push(r.clone());
+        inbound_refs
+            .entry(r.to.clone())
+            .or_default()
+            .push(r.clone());
+    }
+
+    let raw_trace: Vec<ConstraintTraceEntry> = eng
+        .map(|e| e.constraint_trace.borrow().clone())
+        .unwrap_or_default();
+    let mut constraints: Vec<RuntimeConstraintStatus> = raw_trace
+        .into_iter()
+        .map(|c| {
+            let norm_reads: BTreeSet<String> = c
+                .reads
+                .iter()
+                .filter_map(|r| normalize_engine_node_key(r, strip_root))
+                .collect();
+            let id = normalize_engine_node_key(&c.id, strip_root).unwrap_or(c.id);
+            RuntimeConstraintStatus {
+                id,
+                instance: normalize_trace_path(&c.instance, strip_root),
+                type_name: c.type_name,
+                name: c.name,
+                severity: IrSeverity::parse_str(&c.severity).unwrap_or(IrSeverity::Error),
+                status: c.status,
+                reads: norm_reads.into_iter().collect(),
+            }
+        })
+        .collect();
+    constraints.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut forward_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for c in &constraints {
+        let fset = forward_sets.entry(c.id.clone()).or_default();
+        for r in &c.reads {
+            fset.insert(r.clone());
+        }
+        for r in &c.reads {
+            forward_sets.entry(r.clone()).or_default();
+        }
+    }
+    if let Some(e) = eng {
+        for (reader_raw, deps_raw) in e.query_dependencies() {
+            let Some(reader) = normalize_engine_node_key(&reader_raw, strip_root) else {
+                continue;
+            };
+            forward_sets.entry(reader.clone()).or_default();
+            for dep_raw in deps_raw {
+                let Some(dep) = normalize_engine_node_key(&dep_raw, strip_root) else {
+                    continue;
+                };
+                if dep == reader {
+                    continue;
+                }
+                forward_sets.get_mut(&reader).unwrap().insert(dep.clone());
+                forward_sets.entry(dep.clone()).or_default();
+                if let Some(rest) = dep.strip_prefix("edge:") {
+                    let mut parts = rest.splitn(3, '|');
+                    if let (Some(edge_type), Some(edge_member)) = (parts.next(), parts.next()) {
+                        for cand in &insts {
+                            let cb = cand.borrow();
+                            if cb.type_name.as_deref() != Some(edge_type)
+                                || !cb.has_slot(edge_member)
+                            {
+                                continue;
+                            }
+                            let slot_key = format!(
+                                "{}.{edge_member}",
+                                normalize_trace_path(&path_str(&cb.path, None), strip_root)
+                            );
+                            forward_sets.get_mut(&dep).unwrap().insert(slot_key.clone());
+                            forward_sets.entry(slot_key).or_default();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for inst_node in &instances {
+        if let Some(raw_inst) = inst_by_norm_path.get(&inst_node.path) {
+            for (member, slot) in &raw_inst.borrow().slots {
+                if slot.kind != MKind::Opt || slot.state != SlotState::Absent {
+                    forward_sets
+                        .entry(format!("{}.{member}", inst_node.path))
+                        .or_default();
+                }
+            }
+        }
+    }
+
+    let all_keys: Vec<String> = forward_sets.keys().cloned().collect();
+    let mut reverse_sets: BTreeMap<String, BTreeSet<String>> = all_keys
+        .iter()
+        .map(|k| (k.clone(), BTreeSet::new()))
+        .collect();
+    for (reader, deps) in &forward_sets {
+        for dep in deps {
+            if let Some(rset) = reverse_sets.get_mut(dep) {
+                rset.insert(reader.clone());
+            }
+        }
+    }
+    let forward: BTreeMap<String, Vec<String>> = forward_sets
+        .into_iter()
+        .map(|(k, s)| (k, s.into_iter().collect()))
+        .collect();
+    let reverse: BTreeMap<String, Vec<String>> = reverse_sets
+        .into_iter()
+        .map(|(k, s)| (k, s.into_iter().collect()))
+        .collect();
+    let forward_transitive = compute_transitive_map(&all_keys, &forward);
+    let reverse_transitive = compute_transitive_map(&all_keys, &reverse);
+
+    RuntimeDependencyTrace {
+        ok,
+        value: None,
+        outputs_json: None,
+        outputs_value: None,
+        issues,
+        instances,
+        instances_by_type,
+        refs,
+        outbound_refs,
+        inbound_refs,
+        constraints,
+        forward,
+        reverse,
+        forward_transitive,
+        reverse_transitive,
+    }
+}
+
 struct CompiledUnitMeta {
     id: String,
     default_source: String,
@@ -1724,14 +3980,26 @@ struct CompiledUnitMeta {
 }
 
 /// Compiled, static-checked Decl universe ready for validation, evaluation, and inspection.
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct CompiledModel {
-    entry_id: String,
     entry_file: String,
-    units: Vec<CompiledUnitMeta>,
     compile_diags: Vec<CoreDiagnostic>,
     summary: ModelSummary,
     portable: bool,
+    envelope: IrEnvelope,
+    linked_modules: Vec<Rc<Module>>,
+    linked_entry: Rc<Module>,
+    programs_cache: Rc<Programs>,
+    static_deps_cache: RefCell<HashMap<String, StaticDependencyGraph>>,
+}
+
+impl std::fmt::Debug for CompiledModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledModel")
+            .field("entry_file", &self.entry_file)
+            .field("portable", &self.portable)
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for CompiledUnitMeta {
@@ -1751,6 +4019,88 @@ impl CompiledModel {
     /// Return the deterministic structural summary of the compiled model.
     pub fn inspect(&self) -> &ModelSummary {
         &self.summary
+    }
+
+    /// Borrow the underlying validated IR envelope.
+    pub fn envelope(&self) -> &IrEnvelope {
+        &self.envelope
+    }
+
+    /// Borrow the shared query-engine [`Programs`] cache reused across evaluations.
+    pub fn programs_cache(&self) -> &Rc<Programs> {
+        &self.programs_cache
+    }
+
+    /// Return the compile-time bidirectional dependency graph across types, members, constraints, diagnostics, bounds, and refs.
+    pub fn dependencies(&self, strip_root: Option<&StripRootSpec>) -> StaticDependencyGraph {
+        let key = strip_root
+            .map(|sr| {
+                format!(
+                    "{}\0{}",
+                    sr.type_name.as_deref().unwrap_or(""),
+                    sr.input_name.as_deref().unwrap_or("")
+                )
+            })
+            .unwrap_or_default();
+        if let Some(hit) = self.static_deps_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let graph = build_static_dependency_graph(&self.envelope, &self.linked_modules, strip_root);
+        self.static_deps_cache
+            .borrow_mut()
+            .insert(key, graph.clone());
+        graph
+    }
+
+    /// Return sorted upstream dependencies read or referenced by `id`.
+    pub fn deps_of(&self, id: &str, options: &DependencyQueryOptions) -> Vec<String> {
+        let graph = self.dependencies(options.strip_root.as_ref());
+        let map = if options.transitive {
+            &graph.forward_transitive
+        } else {
+            &graph.forward
+        };
+        map.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Return sorted downstream dependents impacted by `id`.
+    pub fn dependents_of(&self, id: &str, options: &DependencyQueryOptions) -> Vec<String> {
+        let graph = self.dependencies(options.strip_root.as_ref());
+        let map = if options.transitive {
+            &graph.reverse_transitive
+        } else {
+            &graph.reverse
+        };
+        map.get(id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn resolve_input_rt(&self, name: &str) -> Option<crate::semantics::RT> {
+        let ast = self.linked_entry.env.inputs.borrow().get(name)?.0.clone();
+        self.linked_entry.env.resolve(&ast, None).ok()
+    }
+
+    pub(crate) fn linked_entry_env(&self) -> &Rc<crate::semantics::Env> {
+        &self.linked_entry.env
+    }
+
+    /// Return the pointer address of the cached query program table (diagnostic/cache-reuse check).
+    #[doc(hidden)]
+    pub fn programs_ptr_addr(&self) -> usize {
+        Rc::as_ptr(&self.programs_cache) as usize
+    }
+
+    fn reset_linked_universe(&self) {
+        self.linked_entry.env.roots_clear();
+        self.linked_entry.env.registry_clear();
+        self.linked_entry.env.diag_set(Vec::new());
+        for mod_rc in &self.linked_modules {
+            mod_rc.env.muted.set(0);
+            *mod_rc.env.const_diag_sink.borrow_mut() = None;
+            for c in mod_rc.env.consts.borrow().values() {
+                c.state.set(false);
+                *c.value.borrow_mut() = Value::Undef;
+            }
+        }
     }
 
     fn bind_inputs(
@@ -1777,11 +4127,11 @@ impl CompiledModel {
             let raw = match src {
                 CoreInput::Json(text) => validate_json_rfc8259(text)
                     .and_then(|()| read_json(text).map_err(fail_msg))
-                    .map_err(|err| {
+                    .map_err(|_| {
                         make_core_diagnostic(
                             &self.entry_file,
                             IrSeverity::Error,
-                            format!("bound document cannot be parsed: {err}"),
+                            "bound document is not well-formed JSON",
                             name,
                             Some("E6004"),
                             None,
@@ -1812,42 +4162,38 @@ impl CompiledModel {
     fn run_with_inputs(
         &self,
         inputs: &IndexMap<String, CoreInput>,
-    ) -> (
-        Option<Rc<Module>>,
-        Option<Rc<crate::engine::Engine>>,
-        Vec<CoreDiagnostic>,
-    ) {
-        let units: Vec<ModuleUnit> = self
-            .units
-            .iter()
-            .map(|u| ModuleUnit {
-                id: u.unit.id.clone(),
-                decls: u.unit.decls.clone(),
-            })
-            .collect();
-        let linked = link_modules(&units, &self.entry_id);
-        let Some(entry) = linked.entry else {
-            return (None, None, self.compile_diags.clone());
-        };
-        let binds = match self.bind_inputs(&linked.modules, inputs) {
+        track: bool,
+        trace_per_constraint: bool,
+    ) -> (Option<Rc<Module>>, Option<Rc<Engine>>, Vec<CoreDiagnostic>) {
+        self.reset_linked_universe();
+        let binds = match self.bind_inputs(&self.linked_modules, inputs) {
             Ok(b) => b,
             Err(diag) => {
                 let mut all = self.compile_diags.clone();
                 all.push(diag);
-                return (None, None, all);
+                return (Some(self.linked_entry.clone()), None, all);
             }
         };
-        let (eng, diags) = run_universe(&linked.modules, &entry, binds);
+        let (eng, diags) = run_universe_with_options(
+            &self.linked_modules,
+            &self.linked_entry,
+            binds,
+            RunUniverseOptions {
+                programs: Some(self.programs_cache.clone()),
+                track,
+                trace_per_constraint,
+            },
+        );
         let mut all = self.compile_diags.clone();
         for d in &diags {
             all.push(diag_to_core_diagnostic(&self.entry_file, d));
         }
-        (Some(entry), Some(eng), all)
+        (Some(self.linked_entry.clone()), Some(eng), all)
     }
 
     /// Validate bound inputs (or fallbacks) and return compile warnings + runtime diagnostics.
     pub fn validate(&self, inputs: &IndexMap<String, CoreInput>) -> ValidateResult {
-        let (_, _, diagnostics) = self.run_with_inputs(inputs);
+        let (_, _, diagnostics) = self.run_with_inputs(inputs, false, false);
         let has_err = diagnostics.iter().any(|d| d.severity == IrSeverity::Error);
         ValidateResult {
             ok: !has_err,
@@ -1858,7 +4204,7 @@ impl CompiledModel {
 
     /// Evaluate requested or exported entry outputs, returning canonical JSON and lossless [`CoreValue`]s.
     pub fn evaluate(&self, options: &EvaluateOptions) -> EvaluateResult {
-        let (entry_opt, eng_opt, diagnostics) = self.run_with_inputs(&options.inputs);
+        let (entry_opt, eng_opt, diagnostics) = self.run_with_inputs(&options.inputs, false, false);
         let has_err = diagnostics.iter().any(|d| d.severity == IrSeverity::Error);
         let (Some(entry), Some(eng)) = (entry_opt, eng_opt) else {
             return EvaluateResult {
@@ -1946,6 +4292,53 @@ impl CompiledModel {
             diagnostics,
             portable: self.portable,
         }
+    }
+
+    /// Execute an opt-in tracked run returning instances, `ref<T>` links, per-constraint traces, and forward/reverse read maps.
+    pub fn trace_dependencies(
+        &self,
+        inputs: &IndexMap<String, CoreInput>,
+        options: &TraceOptions,
+    ) -> RuntimeDependencyTrace {
+        let (entry_opt, eng_opt, diagnostics) = self.run_with_inputs(inputs, true, true);
+        let entry = entry_opt.as_ref().unwrap_or(&self.linked_entry);
+        let mut trace = build_runtime_dependency_trace(
+            entry,
+            eng_opt.as_ref(),
+            &diagnostics,
+            options.strip_root.as_deref(),
+        );
+        if trace.ok {
+            if let Some(eng) = eng_opt {
+                let names: Vec<String> = match &options.outputs {
+                    Some(explicit) => explicit.clone(),
+                    None => entry
+                        .decls
+                        .iter()
+                        .filter_map(|d| match (&d.body, d.exported) {
+                            (crate::ast::DeclBody::Output { name, .. }, true) => Some(name.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                };
+                if !names.is_empty() {
+                    let mut outputs_json = IndexMap::new();
+                    let mut outputs_value = IndexMap::new();
+                    for name in names {
+                        if let Some(val) = entry.env.root(&name) {
+                            let json_text = eng.serialize(&val, &name, false);
+                            if let Ok(cv) = json_to_core_value(&json_text) {
+                                outputs_json.insert(name.clone(), json_text);
+                                outputs_value.insert(name, cv);
+                            }
+                        }
+                    }
+                    trace.outputs_json = Some(outputs_json);
+                    trace.outputs_value = Some(outputs_value);
+                }
+            }
+        }
+        trace
     }
 }
 
@@ -2072,6 +4465,7 @@ pub fn compile_model(envelope: &IrEnvelope, options: &CompileOptions) -> Compile
         for d in check_semantic_module(&mod_linked.decls, Some(mod_linked.env.clone()), None) {
             diagnostics.push(tag_meta_diag(meta, &d));
         }
+        *mod_linked.env.const_diag_sink.borrow_mut() = None;
     }
     let has_err =
         diagnostics.iter().any(|d| d.severity == IrSeverity::Error) || linked.entry.is_none();
@@ -2085,12 +4479,15 @@ pub fn compile_model(envelope: &IrEnvelope, options: &CompileOptions) -> Compile
     }
     let summary = build_summary(envelope, portable);
     let model = CompiledModel {
-        entry_id: envelope.entry.clone(),
         entry_file,
-        units: units_meta,
         compile_diags: diagnostics.clone(),
         summary,
         portable,
+        envelope: envelope.clone(),
+        linked_modules: linked.modules,
+        linked_entry: linked.entry.expect("checked linked entry"),
+        programs_cache: Rc::new(Programs::default()),
+        static_deps_cache: RefCell::new(HashMap::new()),
     };
     CompileResult {
         ok: true,

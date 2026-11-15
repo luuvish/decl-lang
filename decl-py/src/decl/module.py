@@ -8,7 +8,6 @@ import os
 from typing import Any
 
 from .engine import Engine
-from .parse import parse_source
 from .semantics import Env, Scope, sort_diags
 
 
@@ -192,6 +191,8 @@ def load_modules(
             except OSError:
                 report("E3004", f"module not found: {abs_}")
                 return None
+        from .parse import parse_source
+
         parsed = parse_source(src)
         if parsed["errors"]:
             e = parsed["errors"][0]
@@ -275,21 +276,30 @@ def _link_universe(mods: list[Any], entry: Module, report: Any) -> None:
         m.env.diagnostics = entry.env.diagnostics
 
 
-def run_universe(mods: list[Any], entry: Module, binds: list[Any] | None = None) -> dict[str, Any]:
+def run_universe(
+    mods: list[Any],
+    entry: Module,
+    binds: list[Any] | None = None,
+    track: bool = False,
+    trace_per_constraint: bool = False,
+    programs: Any = None,
+) -> dict[str, Any]:
     # the query engine, when selected, evaluates the universe in place of the
     # tree walker (qengine/DESIGN.md); an unhandled form falls back to the tree
     # walker (a hard error under strict mode), clearing the partial round first
     from .pipeline import strict_qengine, use_qengine
     from .qengine.qeval import BoundSpec, Unsupported, qevaluate_universe
 
-    if use_qengine():
+    if not track and not trace_per_constraint and use_qengine():
         m_envs = [m.env for m in mods]
         bspecs = [
             BoundSpec(b["input"], b["raw"], (b.get("module") or entry).env) for b in (binds or [])
         ]
         try:
             # The caller renders the selected roots; do not build discarded JSON.
-            report, eng = qevaluate_universe(m_envs, entry.env, bspecs, False)
+            report, eng = qevaluate_universe(
+                m_envs, entry.env, bspecs, False, programs_override=programs
+            )
             return {"eng": eng, "diags": report.diagnostics}
         except Unsupported as u:
             if strict_qengine():
@@ -322,7 +332,13 @@ def run_universe(mods: list[Any], entry: Module, binds: list[Any] | None = None)
                 sc = Scope(None, {}, o["name"], m.env)
                 eng.bind_root(o["name"], o["expr"], m.env.resolve(o["type"]), sc, True)
 
-    eng = Engine.evaluate(entry.env, bind)
+    eng = Engine.evaluate(
+        entry.env,
+        bind,
+        track=track or trace_per_constraint,
+        programs_override=programs,
+        trace_per_constraint=trace_per_constraint,
+    )
     eng.validate_all("")
     # §6.7: evaluation- and validation-time diagnostics in (path, id) order
     entry.env.diagnostics[:] = sort_diags(entry.env.diagnostics)

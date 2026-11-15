@@ -1,0 +1,35 @@
+[
+  {
+    "name": "ir_convergence_service_graph",
+    "op": "ir_convergence_service_graph",
+    "source": "tests/ir/service_graph.decl"
+  },
+  {
+    "name": "ir_convergence_all_20_expr_kinds",
+    "op": "ir_convergence_all_20_expr_kinds"
+  },
+  {
+    "name": "auto_vs_core_structural_parity",
+    "op": "auto_vs_core_structural_parity"
+  },
+  {
+    "name": "boundary_three_state_and_precision",
+    "op": "boundary_precision"
+  },
+  {
+    "name": "service_graph_validation",
+    "op": "service_graph_validation"
+  },
+  {
+    "name": "json_schema_roundtrip_and_losses",
+    "op": "json_schema_interop"
+  },
+  {
+    "name": "json_schema_foreign_import",
+    "op": "json_schema_foreign_import"
+  },
+  {
+    "name": "dependency_graphs_static_and_runtime",
+    "op": "dependency_graphs"
+  }
+]

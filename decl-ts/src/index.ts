@@ -9,6 +9,8 @@
  * @packageDocumentation
  */
 export * from './core.ts';
+import { Diagnostic as schemaDiagnostic } from './core.ts';
+import type { Diagnostic as ApiDiagnostic } from './api.ts';
 
 /**
  * The high-level API in the command line's vocabulary: `evaluate` binds
@@ -29,7 +31,6 @@ export {
   DeclError,
 } from './api.ts';
 export type {
-  Diagnostic,
   EvaluateOptions,
   RenderOptions,
   Rendered,
@@ -37,6 +38,8 @@ export type {
   InputDocument,
   JsonValue,
 } from './api.ts';
+export const Diagnostic = schemaDiagnostic;
+export type Diagnostic = ApiDiagnostic;
 
 /**
  * The Node.js platform: `initParser` locates the grammar's wasm files on

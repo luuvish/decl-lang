@@ -134,5 +134,29 @@ check(
   lib.stderr + lib.stdout,
 );
 
+// 6. zero-WASM core schema entry (`decl-lang/core` without calling initParser)
+writeFileSync(
+  join(dir, 'core-schema.mjs'),
+  `
+import { Type, TypeCompiler, toJsonSchema } from 'decl-lang/core';
+const Cfg = Type.Object({
+  host: Type.Default(Type.String(), 'localhost'),
+  port: Type.Integer({ minimum: 1, maximum: 65535 }),
+});
+const compiled = TypeCompiler.compile(Cfg);
+const parsed = compiled.parse({ port: 8080 });
+const js = toJsonSchema(compiled);
+console.log(JSON.stringify({ host: parsed.host, port: parsed.port, fidelity: js.fidelity, schema: js.schema.$schema }));
+`,
+);
+const coreLib = spawnSync('node', [join(dir, 'core-schema.mjs')], { encoding: 'utf8', cwd: dir });
+check(
+  'decl-lang/core schema + json-schema runs without initParser',
+  coreLib.status === 0 &&
+    coreLib.stdout.trim() ===
+      '{"host":"localhost","port":8080,"fidelity":"exact","schema":"https://json-schema.org/draft/2020-12/schema"}',
+  coreLib.stderr + coreLib.stdout,
+);
+
 console.log(`\nTOTAL ${pass} ok, ${fail} failed`);
 process.exitCode = fail > 0 ? 1 : 0;

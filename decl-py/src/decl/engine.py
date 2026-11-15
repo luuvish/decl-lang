@@ -169,6 +169,9 @@ class Engine:
         # Sessions and retained reference rounds enable dependency recording.
         # Ordinary one-shot work avoids the per-slot graph allocation (F21).
         self.track = False
+        self.trace_per_constraint = False
+        self.constraint_trace: list[dict[str, Any]] = []
+        self.when_seq = 0
         self.programs: Programs | None = None
         self.revisions: Revisions | None = None
         self.edits: Edits | None = None
@@ -1222,7 +1225,7 @@ class Engine:
             raise DeferSig()
         self.record(
             f"edge:{type_name}|{member}|{path_str(sc.inst.path)}"
-            if self.round_cache
+            if self.round_cache or self.trace_per_constraint
             else f"referrers:{type_name}"
         )
         self_path = sc.inst.path
@@ -1341,6 +1344,8 @@ class Engine:
         track: bool = False,
         incremental: bool = False,
         initial: Engine | None = None,
+        programs_override: Programs | None = None,
+        trace_per_constraint: bool = False,
     ) -> Engine:
         """Evaluate a universe (§7.6, §9.3): `bind` binds every root on a fresh
         engine; the rounds repeat, each answering `$referrers` from the previous
@@ -1354,7 +1359,15 @@ class Engine:
         seen: set[str] = set()
         round_ = 0
         retained: Engine | None = initial
-        programs = initial.programs if initial else Programs() if incremental else None
+        programs = (
+            programs_override
+            if programs_override is not None
+            else initial.programs
+            if initial
+            else Programs()
+            if incremental
+            else None
+        )
         types = RoundCache.types_of(env) if incremental else set()
         incremental = incremental and bool(types)
         cache = RoundCache(types) if incremental else None
@@ -1366,6 +1379,9 @@ class Engine:
             eng.round_cache = cache
             eng.revisions = cache.revisions if cache and cache.revisions.revision > 0 else None
             eng.programs = programs
+            eng.trace_per_constraint = trace_per_constraint
+            eng.constraint_trace = []
+            eng.when_seq = 0
             eng.track = track or (incremental and reusing)
             eng.prev = prev
             mark = len(env.diagnostics)
@@ -1514,8 +1530,11 @@ class Engine:
                 return raw
             if is_str(raw):
                 segs = parse_path(raw, sc.root_name)
-                if self.resolve_canonical(segs) is _UNDEF:
+                target = self.resolve_canonical(segs)
+                if target is _UNDEF:
                     fail(f"dangling reference {raw}", "E6002")
+                if not self.member_of(target, rt["target"], sc):
+                    fail(f"reference target {raw} does not satisfy expected type", "E4001")
                 return Ref(segs)
             if isinstance(raw, (RecInst, ArrV, MapV)):
                 return Ref(raw.path)
@@ -2167,6 +2186,9 @@ class Engine:
             self.validate_inst(inst, root_name)
 
     def validate_inst(self, inst: RecInst, root_name: str) -> None:
+        if self.trace_per_constraint:
+            self._run_asserts_traced(inst, inst.rt["asserts"], root_name, set(), False)
+            return
         self.step(
             f"assert:{path_str(inst.path)}",
             lambda: self.run_asserts(inst, inst.rt["asserts"], root_name),
@@ -2183,6 +2205,95 @@ class Engine:
             slot.value = None
         return True
 
+    def _assert_severity(self, inst: RecInst, a: dict[str, Any]) -> str:
+        tail = a.get("tail")
+        if tail is None:
+            return "error"
+        if tail["t"] == "inline":
+            return str(tail["severity"])
+        d = (
+            inst.menv.diags.get(tail["name"]) if inst.menv is not None else None
+        ) or self.env.diags.get(tail["name"])
+        return str(d["severity"]) if d is not None else "error"
+
+    def _when_inner_asserts(self, a: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            {
+                "kind": "assert",
+                "name": b["name"],
+                "cond": b["cond"],
+                "tail": b.get("tail"),
+                "origin": a.get("origin"),
+                "menv": a.get("menv"),
+            }
+            if b["m"] == "assert"
+            else {
+                "kind": "when",
+                "cond": b["cond"],
+                "body": b["body"],
+                "origin": a.get("origin"),
+                "menv": a.get("menv"),
+            }
+            for b in a["body"]
+            if b["m"] in ("assert", "when")
+        ]
+
+    def _report_failed_assert(
+        self, inst: RecInst, a: dict[str, Any], sc: Scope, root_name: str
+    ) -> None:
+        id_ = f"{a.get('origin') or inst.type_name}.{a['name']}"
+        tail = a.get("tail")
+        if tail is None:
+            self.env.report(
+                {
+                    "severity": "error",
+                    "id": id_,
+                    "message": f"assert {a['name']} failed",
+                    "path": path_str(inst.path),
+                    "code": "E6001",
+                }
+            )
+            return
+        if tail["t"] == "inline":
+            msg = "".join(p if is_str(p) else self.to_str(self.ev(p, sc)) for p in tail["template"])
+            sev = tail["severity"]
+            self.env.report(
+                {
+                    "severity": sev,
+                    "id": id_,
+                    "message": msg,
+                    "path": path_str(inst.path),
+                    "code": "E6001" if sev == "error" else "W6001" if sev == "warn" else "I6001",
+                }
+            )
+            return
+        d = (
+            inst.menv.diags.get(tail["name"]) if inst.menv is not None else None
+        ) or self.env.diags[tail["name"]]
+        args = [self.ev(x, sc) for x in tail["args"]]
+        psc = Scope(
+            None,
+            {p["name"]: args[i] for i, p in enumerate(d["params"])},
+            root_name,
+            inst.menv,
+        )
+        msg = "".join(p if is_str(p) else self.to_str(self.ev(p, psc)) for p in d["template"])
+        self.env.report(
+            {
+                "severity": d["severity"],
+                "id": id_,
+                "message": msg,
+                "path": path_str(inst.path),
+                "code": (
+                    "E6001"
+                    if d["severity"] == "error"
+                    else "W6001"
+                    if d["severity"] == "warn"
+                    else "I6001"
+                ),
+            }
+        )
+
     def run_asserts(self, inst: RecInst, asserts: list[Any], root_name: str) -> None:
         sc0 = Scope(inst, {}, root_name, inst.menv)
         for a in asserts:
@@ -2193,27 +2304,7 @@ class Engine:
                 except (Taint, EvalErr):
                     continue
                 if cond is True:
-                    inner = [
-                        {
-                            "kind": "assert",
-                            "name": b["name"],
-                            "cond": b["cond"],
-                            "tail": b.get("tail"),
-                            "origin": a.get("origin"),
-                            "menv": a.get("menv"),
-                        }
-                        if b["m"] == "assert"
-                        else {
-                            "kind": "when",
-                            "cond": b["cond"],
-                            "body": b["body"],
-                            "origin": a.get("origin"),
-                            "menv": a.get("menv"),
-                        }
-                        for b in a["body"]
-                        if b["m"] in ("assert", "when")
-                    ]
-                    self.run_asserts(inst, inner, root_name)
+                    self.run_asserts(inst, self._when_inner_asserts(a), root_name)
                 continue
             try:
                 ok = self.ev(a["cond"], sc)
@@ -2231,60 +2322,102 @@ class Engine:
                 continue
             if ok is True:
                 continue
-            id_ = f"{a.get('origin') or inst.type_name}.{a['name']}"
-            tail = a.get("tail")
-            if tail is None:
-                self.env.report(
-                    {
-                        "severity": "error",
-                        "id": id_,
-                        "message": f"assert {a['name']} failed",
-                        "path": path_str(inst.path),
-                        "code": "E6001",
-                    }
-                )
+            self._report_failed_assert(inst, a, sc, root_name)
+
+    def _run_asserts_traced(
+        self,
+        inst: RecInst,
+        asserts: list[Any],
+        root_name: str,
+        guard_reads: set[str],
+        skipped: bool,
+    ) -> None:
+        sc0 = Scope(inst, {}, root_name, inst.menv)
+        inst_path = path_str(inst.path)
+        for a in asserts:
+            sc = sc0.with_menv(a["menv"]) if a.get("menv") is not None else sc0
+            if a["kind"] == "when":
+                inner = self._when_inner_asserts(a)
+                if skipped:
+                    self._run_asserts_traced(inst, inner, root_name, guard_reads, True)
+                    continue
+                self.when_seq += 1
+                temp_key = f"__when__{self.when_seq}"
+
+                def _eval_when(cond_expr: Any = a["cond"], when_sc: Scope = sc) -> bool:
+                    try:
+                        return self.ev(cond_expr, when_sc) is True
+                    except (Taint, EvalErr):
+                        return False
+
+                cond = bool(self.step(temp_key, _eval_when))
+                next_guards = set(guard_reads)
+                next_guards.update(self.reads.get(temp_key, ()))
+                self.reads.pop(temp_key, None)
+                self._run_asserts_traced(inst, inner, root_name, next_guards, not cond)
                 continue
-            if tail["t"] == "inline":
-                msg = "".join(
-                    p if is_str(p) else self.to_str(self.ev(p, sc)) for p in tail["template"]
-                )
-                sev = tail["severity"]
-                self.env.report(
-                    {
-                        "severity": sev,
-                        "id": id_,
-                        "message": msg,
-                        "path": path_str(inst.path),
-                        "code": "E6001"
-                        if sev == "error"
-                        else "W6001"
-                        if sev == "warn"
-                        else "I6001",
-                    }
-                )
-            else:
-                d = (
-                    inst.menv.diags.get(tail["name"]) if inst.menv is not None else None
-                ) or self.env.diags[tail["name"]]
-                args = [self.ev(x, sc) for x in tail["args"]]
-                psc = Scope(
-                    None,
-                    {p["name"]: args[i] for i, p in enumerate(d["params"])},
-                    root_name,
-                    inst.menv,
-                )
-                msg = "".join(
-                    p if is_str(p) else self.to_str(self.ev(p, psc)) for p in d["template"]
-                )
-                self.env.report(
-                    {
-                        "severity": d["severity"],
-                        "id": id_,
-                        "message": msg,
-                        "path": path_str(inst.path),
-                        "code": "E6001" if d["severity"] == "error" else "W6001",
-                    }
-                )
+
+            step_key = f"assert:{inst_path}#{a['name']}"
+            severity = self._assert_severity(inst, a)
+            if skipped:
+                if self.track:
+                    self.reads[step_key] = set(guard_reads)
+                entry: dict[str, Any] = {
+                    "id": step_key,
+                    "instance": inst_path,
+                    "name": a["name"],
+                    "severity": severity,
+                    "status": "skipped",
+                    "reads": sorted(guard_reads),
+                }
+                if inst.type_name:
+                    entry["type"] = inst.type_name
+                self.constraint_trace.append(entry)
+                continue
+
+            status = "passed"
+
+            def _eval_assert(
+                assert_item: dict[str, Any] = a,
+                assert_sc: Scope = sc,
+            ) -> None:
+                nonlocal status
+                for g in guard_reads:
+                    self.record(g)
+                try:
+                    ok = self.ev(assert_item["cond"], assert_sc)
+                except Taint:
+                    status = "skipped"
+                    return
+                except EvalErr as e:
+                    status = "failed"
+                    self.env.report(
+                        {
+                            "severity": "error",
+                            "message": f"{assert_item['name']}: {e.msg}",
+                            "path": inst_path,
+                            "code": e.code,
+                        }
+                    )
+                    return
+                if ok is True:
+                    status = "passed"
+                    return
+                status = "failed"
+                self._report_failed_assert(inst, assert_item, assert_sc, root_name)
+
+            self.step(step_key, _eval_assert)
+            done_entry: dict[str, Any] = {
+                "id": step_key,
+                "instance": inst_path,
+                "name": a["name"],
+                "severity": severity,
+                "status": status,
+                "reads": sorted(self.reads.get(step_key, ())),
+            }
+            if inst.type_name:
+                done_entry["type"] = inst.type_name
+            self.constraint_trace.append(done_entry)
 
     # ---------- serialization ----------
     # canonical JSON of a value (§10.4, D29): derived members included,

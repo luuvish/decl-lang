@@ -16,7 +16,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .engine import Engine
-from .parse import parse_expr_text
 from .semantics import (
     ABSENT,
     ArrV,
@@ -325,6 +324,8 @@ class _Parser:
         return RenderError("E7001", message, _at(at), self.path)
 
     def expr(self, text: str, at: tuple[int, int]) -> dict[str, Any]:
+        from .parse import parse_expr_text
+
         e = parse_expr_text(text)
         if e is None:
             raise self.fail(f"expression does not parse: {text.strip()}", at)
@@ -333,6 +334,8 @@ class _Parser:
     def iter_and_filter(self, text: str, at: tuple[int, int]) -> tuple[Any, Any]:
         """`for x in e if c`: the filter is the last top-level `if` whose two
         sides both parse; an `if` inside brackets or a string is the expression's"""
+        from .parse import parse_expr_text
+
         cands: list[int] = []
         depth = 0
         quote: str | None = None

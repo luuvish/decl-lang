@@ -4536,6 +4536,138 @@ pub fn serialize_ir(envelope: &IrEnvelope) -> Result<String, String> {
     Ok(enc_envelope_raw(envelope))
 }
 
+pub(crate) fn ir_expr_to_json(expr: &IrExpr) -> String {
+    enc_expr(expr)
+}
+
+pub(crate) fn ir_type_to_json(ty: &IrType) -> String {
+    enc_type(ty)
+}
+
+pub(crate) fn ir_member_to_json(mem: &IrMember) -> String {
+    enc_member(mem)
+}
+
+pub(crate) fn ir_tail_to_json(tail: &IrElseTail) -> String {
+    enc_tail(tail)
+}
+
+pub(crate) fn ir_anns_to_json(anns: &[IrAnnotation]) -> String {
+    enc_anns(anns)
+}
+
+pub(crate) fn ir_decl_to_json(decl: &IrDecl) -> String {
+    enc_decl(decl)
+}
+
+pub(crate) fn ir_module_to_json(m: &IrModule) -> String {
+    let ds: Vec<String> = m.declarations.iter().map(enc_decl).collect();
+    let mut parts = vec![
+        format!("\"id\":{}", json_str(&m.id)),
+        format!("\"declarations\":[{}]", ds.join(",")),
+    ];
+    if let Some(orig) = &m.origin {
+        parts.push(format!("\"origin\":{}", enc_origin(orig)));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+pub(crate) fn ir_json_to_expr(json_text: &str, file: &str) -> Result<IrExpr, String> {
+    validate_json_rfc8259(json_text)?;
+    let raw = read_json(json_text).map_err(fail_msg)?;
+    let mut dec = IrDecoder::new(file);
+    let out = dec.read_expr(&raw, "$");
+    if let Some(first) = dec.diags.first() {
+        return Err(first.message.clone());
+    }
+    out.ok_or_else(|| "invalid IR expression".to_string())
+}
+
+pub(crate) fn ir_json_to_type(json_text: &str, file: &str) -> Result<IrType, String> {
+    validate_json_rfc8259(json_text)?;
+    let raw = read_json(json_text).map_err(fail_msg)?;
+    let mut dec = IrDecoder::new(file);
+    let out = dec.read_type(&raw, "$");
+    if let Some(first) = dec.diags.first() {
+        return Err(first.message.clone());
+    }
+    out.ok_or_else(|| "invalid IR type".to_string())
+}
+
+pub(crate) fn ir_json_to_member(json_text: &str, file: &str) -> Result<IrMember, String> {
+    validate_json_rfc8259(json_text)?;
+    let raw = read_json(json_text).map_err(fail_msg)?;
+    let mut dec = IrDecoder::new(file);
+    let out = dec.read_member(&raw, "$");
+    if let Some(first) = dec.diags.first() {
+        return Err(first.message.clone());
+    }
+    out.ok_or_else(|| "invalid IR member".to_string())
+}
+
+pub(crate) fn ir_json_to_tail(json_text: &str, file: &str) -> Result<IrElseTail, String> {
+    validate_json_rfc8259(json_text)?;
+    let raw = read_json(json_text).map_err(fail_msg)?;
+    let mut dec = IrDecoder::new(file);
+    let out = dec.read_tail(&raw, "$");
+    if let Some(first) = dec.diags.first() {
+        return Err(first.message.clone());
+    }
+    out.ok_or_else(|| "invalid IR tail".to_string())
+}
+
+pub(crate) fn ir_json_to_anns(json_text: &str, file: &str) -> Result<Vec<IrAnnotation>, String> {
+    validate_json_rfc8259(json_text)?;
+    let raw = read_json(json_text).map_err(fail_msg)?;
+    let mut dec = IrDecoder::new(file);
+    let out = dec.read_anns(&raw, "$");
+    if let Some(first) = dec.diags.first() {
+        return Err(first.message.clone());
+    }
+    Ok(out)
+}
+
+pub(crate) fn ir_json_to_decl(json_text: &str, file: &str) -> Result<IrDecl, String> {
+    validate_json_rfc8259(json_text)?;
+    let raw = read_json(json_text).map_err(fail_msg)?;
+    let mut dec = IrDecoder::new(file);
+    let out = dec.read_decl(&raw, "$");
+    if let Some(first) = dec.diags.first() {
+        return Err(first.message.clone());
+    }
+    out.ok_or_else(|| "invalid IR declaration".to_string())
+}
+
+pub(crate) fn ir_json_to_module(json_text: &str, file: &str) -> Result<IrModule, String> {
+    validate_json_rfc8259(json_text)?;
+    let raw = read_json(json_text).map_err(fail_msg)?;
+    let Some(mm) = field_map(&raw) else {
+        return Err("IR module must be an object".to_string());
+    };
+    let Some(id) = get_field(mm, "id").and_then(as_non_empty_str) else {
+        return Err("module id must be non-empty string".to_string());
+    };
+    let Some(Value::JArr(raw_decls)) = get_field(mm, "declarations") else {
+        return Err("module declarations must be an array".to_string());
+    };
+    let mut dec = IrDecoder::new(file);
+    let mut declarations = Vec::new();
+    for (j, rd) in raw_decls.iter().enumerate() {
+        if let Some(d) = dec.read_decl(rd, &format!("$.declarations[{j}]")) {
+            declarations.push(d);
+        }
+    }
+    let origin = get_field(mm, "origin").and_then(|o| dec.read_origin(o, "$.origin"));
+    if let Some(first) = dec.diags.first() {
+        return Err(first.message.clone());
+    }
+    Ok(IrModule {
+        id: id.to_string(),
+        declarations,
+        origin,
+    })
+}
+
 // ---------------- frontend bridges (.decl -> IrEnvelope) ----------------
 
 /// Parse `.decl` source text, run surface checks (`E4052`), and lower into a single-module [`IrEnvelope`].

@@ -1,0 +1,563 @@
+[
+  {
+    "name": "ir_convergence_service_graph",
+    "ir_valid_diags": 0,
+    "compile_diags": 0,
+    "valid_matches_decl": true,
+    "self_link_matches_decl": true,
+    "warn_matches_decl": true,
+    "self_link_issues": [
+      {
+        "code": "E6001",
+        "id": "Link.different_services",
+        "severity": "error",
+        "message": "self link on api.internal",
+        "path": [
+          "links",
+          0
+        ],
+        "decl_path": "$.links[0]"
+      }
+    ],
+    "warn_issues": [
+      {
+        "code": "W6001",
+        "id": "Service.scaled",
+        "severity": "warn",
+        "message": "replica count 24 exceeds 16",
+        "path": [
+          "services",
+          0
+        ],
+        "decl_path": "$.services[0]"
+      }
+    ]
+  },
+  {
+    "name": "ir_convergence_all_20_expr_kinds",
+    "compile_diags": 0,
+    "kinds_count": 20,
+    "present_kinds": [
+      "arr",
+      "bin",
+      "call",
+      "comp",
+      "ctx",
+      "if",
+      "index",
+      "lambda",
+      "lit",
+      "mapcomp",
+      "match",
+      "member",
+      "name",
+      "obj",
+      "pattern",
+      "quantity",
+      "referrers",
+      "template",
+      "un",
+      "with"
+    ],
+    "eval_ok": true,
+    "d_lit": "ok",
+    "d_qty": {
+      "value": 0.5,
+      "unit": "s"
+    },
+    "d_tpl": "name=alpha",
+    "d_ctx_path_len": 7,
+    "d_referrers_cnt": 0,
+    "d_arr_spread": [
+      1,
+      2,
+      99
+    ],
+    "d_comp": [
+      2,
+      4
+    ],
+    "d_mapcomp": {
+      "k_1": 2,
+      "k_2": 3
+    },
+    "d_bin_un": 5,
+    "d_if": "pos",
+    "d_lambda_call": true,
+    "d_index": 1,
+    "d_with": {
+      "name": "alpha",
+      "score": 6
+    },
+    "d_pattern_match": true,
+    "d_match": "num=7"
+  },
+  {
+    "name": "auto_vs_core_structural_parity",
+    "is_pure_structural": true,
+    "all_match_core": true,
+    "results": [
+      {
+        "label": "valid",
+        "matches_core": true,
+        "ok": true,
+        "issues": []
+      },
+      {
+        "label": "missing_required",
+        "matches_core": true,
+        "ok": false,
+        "issues": [
+          {
+            "code": "E4002",
+            "severity": "error",
+            "message": "required member name missing",
+            "path": [
+              "name"
+            ],
+            "decl_path": "$.name"
+          }
+        ]
+      },
+      {
+        "label": "extra_field",
+        "matches_core": true,
+        "ok": false,
+        "issues": [
+          {
+            "code": "E4003",
+            "severity": "error",
+            "message": "undeclared member unknown on closed record HostConfig",
+            "path": [
+              "unknown"
+            ],
+            "decl_path": "$.unknown"
+          }
+        ]
+      },
+      {
+        "label": "pattern_and_range",
+        "matches_core": true,
+        "ok": false,
+        "issues": [
+          {
+            "code": "E4001",
+            "severity": "error",
+            "message": "no union arm matches",
+            "path": [
+              "mode"
+            ],
+            "decl_path": "$.mode"
+          },
+          {
+            "code": "E4001",
+            "severity": "error",
+            "message": "does not match /^[a-z][a-z0-9-]{1,15}$/",
+            "path": [
+              "name"
+            ],
+            "decl_path": "$.name"
+          },
+          {
+            "code": "E4001",
+            "severity": "error",
+            "message": "no union arm matches",
+            "path": [
+              "note"
+            ],
+            "decl_path": "$.note"
+          },
+          {
+            "code": "E4001",
+            "severity": "error",
+            "message": "out of range 1..65535",
+            "path": [
+              "port"
+            ],
+            "decl_path": "$.port"
+          },
+          {
+            "code": "E4001",
+            "severity": "error",
+            "message": "array size 0 outside 1..3",
+            "path": [
+              "tags"
+            ],
+            "decl_path": "$.tags"
+          }
+        ]
+      },
+      {
+        "label": "malformed_json",
+        "matches_core": true,
+        "ok": false,
+        "issues": [
+          {
+            "code": "E6004",
+            "severity": "error",
+            "message": "bound document is not well-formed JSON",
+            "path": [],
+            "decl_path": "$"
+          }
+        ]
+      },
+      {
+        "label": "unsafe_int_json",
+        "matches_core": true,
+        "ok": false,
+        "issues": [
+          {
+            "code": "E4001",
+            "severity": "error",
+            "message": "out of range 1..65535",
+            "path": [
+              "port"
+            ],
+            "decl_path": "$.port"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "boundary_three_state_and_precision",
+    "ok": true,
+    "has_opt_key": false,
+    "nullable": null,
+    "dflt_lit": "auto",
+    "dflt_expr": "db.internal",
+    "big_str": "9007199254740993",
+    "ratio_from_int_lexeme": 6,
+    "timeout_normalized": {
+      "value": 1.5,
+      "unit": "s"
+    },
+    "float_for_int_ok": false,
+    "float_for_int_codes": [
+      "E4001"
+    ],
+    "bad_unit_ok": false,
+    "bad_unit_codes": [
+      "E4073"
+    ],
+    "has_doc_annotation": true,
+    "has_deprecated_annotation": true,
+    "json_schema_doc": "Boundary precision schema",
+    "json_schema_deprecated": true
+  },
+  {
+    "name": "service_graph_validation",
+    "cycle_ok": true,
+    "cycle_warnings": 0,
+    "resolved_target_host": "db.local",
+    "unref_ok": true,
+    "unref_warnings": [
+      {
+        "code": "W6001",
+        "id": "Service.referenced",
+        "severity": "warn",
+        "message": "service api.local has zero inbound links",
+        "path": [
+          "services",
+          "api"
+        ],
+        "decl_path": "$.services[\"api\"]"
+      }
+    ],
+    "dangling_ok": false,
+    "dangling_issues": [
+      {
+        "code": "E6002",
+        "severity": "error",
+        "message": "dangling reference $.services[\"missing\"]",
+        "path": [
+          "links",
+          0,
+          "target"
+        ],
+        "decl_path": "$.links[0].target"
+      },
+      {
+        "code": "W6001",
+        "id": "Service.referenced",
+        "severity": "warn",
+        "message": "service api.local has zero inbound links",
+        "path": [
+          "services",
+          "api"
+        ],
+        "decl_path": "$.services[\"api\"]"
+      }
+    ],
+    "wrong_type_ok": false,
+    "wrong_type_issues": [
+      {
+        "code": "E4001",
+        "severity": "error",
+        "message": "reference target $.links[0] does not satisfy expected type",
+        "path": [
+          "links",
+          0,
+          "target"
+        ],
+        "decl_path": "$.links[0].target"
+      },
+      {
+        "code": "W6001",
+        "id": "Service.referenced",
+        "severity": "warn",
+        "message": "service api.local has zero inbound links",
+        "path": [
+          "services",
+          "api"
+        ],
+        "decl_path": "$.services[\"api\"]"
+      }
+    ],
+    "self_tls_ok": false,
+    "self_tls_issues": [
+      {
+        "code": "E6001",
+        "id": "Link.no_self_loop",
+        "severity": "error",
+        "message": "self-loop disallowed",
+        "path": [
+          "links",
+          0
+        ],
+        "decl_path": "$.links[0]"
+      },
+      {
+        "code": "E6001",
+        "id": "Service.tls_port",
+        "severity": "error",
+        "message": "TLS service must not listen on plaintext port 80",
+        "path": [
+          "services",
+          "api"
+        ],
+        "decl_path": "$.services[\"api\"]"
+      }
+    ],
+    "derived_mismatch_codes": [
+      "E6001",
+      "E4005"
+    ],
+    "hidden_supplied_codes": [
+      "W6001",
+      "E4006"
+    ],
+    "fail_on_warn_has_issues": true
+  },
+  {
+    "name": "json_schema_roundtrip_and_losses",
+    "schema_uri": "https://json-schema.org/draft/2020-12/schema",
+    "fidelity": "narrowed",
+    "input_derived_read_only": true,
+    "input_required": [
+      "name",
+      "port",
+      "count",
+      "tags",
+      "latency"
+    ],
+    "output_required": [
+      "name",
+      "port",
+      "count",
+      "tags",
+      "latency",
+      "dfltDyn",
+      "label"
+    ],
+    "hidden_omitted": true,
+    "loss_kinds": [
+      "reference_target",
+      "computed_default",
+      "int64_precision",
+      "reverse_query",
+      "semantic_constraint",
+      "hidden_member",
+      "derived_computation",
+      "unit_quantity"
+    ],
+    "string_pattern_eliminates_int64": true,
+    "strict_threw": true,
+    "embed_roundtrip_fidelity": "exact",
+    "embed_roundtrip_losses": 0,
+    "embed_ir_identical": true,
+    "embed_eval_matches": true,
+    "hybrid_bundle_matches": true
+  },
+  {
+    "name": "json_schema_foreign_import",
+    "pure_fidelity": "exact",
+    "pure_losses": 0,
+    "pure_ok": true,
+    "pure_bad_ok": false,
+    "pure_bad_count": 3,
+    "lossy_fidelity": "narrowed",
+    "lossy_losses": [
+      {
+        "kind": "non_portable_regex",
+        "path": "$.badRegex",
+        "construct": "pattern",
+        "boundary": "both",
+        "impact": "rejected",
+        "detail": "E4119: non-portable regex /^(?=foo)\\1+$/: unsupported construct (?"
+      },
+      {
+        "kind": "unsupported_combinator",
+        "path": "$.choice",
+        "construct": "oneOf",
+        "boundary": "both",
+        "impact": "lossy_roundtrip",
+        "detail": "JSON Schema exclusive \"oneOf\" is widened to Decl union type"
+      },
+      {
+        "kind": "unsupported_combinator",
+        "path": "$.disallowed",
+        "construct": "not",
+        "boundary": "both",
+        "impact": "lossy_roundtrip",
+        "detail": "JSON Schema keyword \"not\" is not supported directly by Decl structural types"
+      },
+      {
+        "kind": "unsupported_combinator",
+        "path": "$.guarded",
+        "construct": "if",
+        "boundary": "both",
+        "impact": "lossy_roundtrip",
+        "detail": "JSON Schema keyword \"if\" is not supported directly by Decl structural types"
+      },
+      {
+        "kind": "unsupported_combinator",
+        "path": "$.guarded",
+        "construct": "then",
+        "boundary": "both",
+        "impact": "lossy_roundtrip",
+        "detail": "JSON Schema keyword \"then\" is not supported directly by Decl structural types"
+      }
+    ],
+    "strict_threw": true,
+    "strict_kinds": [
+      "non_portable_regex",
+      "unsupported_combinator",
+      "unsupported_combinator",
+      "unsupported_combinator",
+      "unsupported_combinator"
+    ]
+  },
+  {
+    "name": "dependency_graphs_static_and_runtime",
+    "static_has_referrers_edge": true,
+    "link_target_dependents_transitive": [
+      "Link#no_self_loop",
+      "Service#referenced"
+    ],
+    "service_referenced_deps_transitive": [
+      "Link.target",
+      "Service.host",
+      "diagnostic:unused_service",
+      "type:Service"
+    ],
+    "service_url_deps": [
+      "Service.host",
+      "Service.port",
+      "Service.tls"
+    ],
+    "static_node_count": 16,
+    "tls_on_ok": false,
+    "tls_on_constraints": [
+      {
+        "id": "assert:$.links[0]#no_self_loop",
+        "instance": "$.links[0]",
+        "type": "Link",
+        "name": "no_self_loop",
+        "severity": "error",
+        "status": "passed",
+        "reads": [
+          "$.links[0].source",
+          "$.links[0].target"
+        ]
+      },
+      {
+        "id": "assert:$.services[\"api\"]#referenced",
+        "instance": "$.services[\"api\"]",
+        "type": "Service",
+        "name": "referenced",
+        "severity": "warn",
+        "status": "failed",
+        "reads": [
+          "$.links[0].target",
+          "$.services[\"api\"].host",
+          "edge:Link|target|$.services[\"api\"]"
+        ]
+      },
+      {
+        "id": "assert:$.services[\"api\"]#tls_port",
+        "instance": "$.services[\"api\"]",
+        "type": "Service",
+        "name": "tls_port",
+        "severity": "error",
+        "status": "failed",
+        "reads": [
+          "$.services[\"api\"].port",
+          "$.services[\"api\"].tls"
+        ]
+      },
+      {
+        "id": "assert:$.services[\"db\"]#referenced",
+        "instance": "$.services[\"db\"]",
+        "type": "Service",
+        "name": "referenced",
+        "severity": "warn",
+        "status": "passed",
+        "reads": [
+          "edge:Link|target|$.services[\"db\"]"
+        ]
+      },
+      {
+        "id": "assert:$.services[\"db\"]#tls_port",
+        "instance": "$.services[\"db\"]",
+        "type": "Service",
+        "name": "tls_port",
+        "severity": "error",
+        "status": "skipped",
+        "reads": [
+          "$.services[\"db\"].tls"
+        ]
+      }
+    ],
+    "tls_on_inbound_db": [
+      {
+        "from": "$.links[0]",
+        "member": "target",
+        "slotPath": "$.links[0].target",
+        "to": "$.services[\"db\"]",
+        "targetType": "Service"
+      }
+    ],
+    "tls_on_reverse_db_port": [
+      "$.services[\"db\"]._slug",
+      "$.services[\"db\"].url"
+    ],
+    "tls_on_reverse_api_port": [
+      "$.services[\"api\"]._slug",
+      "$.services[\"api\"].url",
+      "assert:$.services[\"api\"]#tls_port"
+    ],
+    "tls_off_ok": true,
+    "tls_off_skipped_constraint": {
+      "id": "assert:$.services[\"api\"]#tls_port",
+      "instance": "$.services[\"api\"]",
+      "type": "Service",
+      "name": "tls_port",
+      "severity": "error",
+      "status": "skipped",
+      "reads": [
+        "$.services[\"api\"].tls"
+      ]
+    }
+  }
+]

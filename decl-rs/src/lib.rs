@@ -13,6 +13,7 @@ pub mod engine;
 pub mod fmt;
 pub mod infer;
 pub mod ir;
+pub mod json_schema;
 pub mod lsp;
 pub mod module;
 pub mod package;
@@ -23,6 +24,7 @@ pub mod render;
 pub mod repl;
 #[cfg(feature = "runtime-diagnostics")]
 pub mod retention_diagnostics;
+pub mod schema;
 pub mod semantics;
 pub mod session;
 pub mod subsume;
@@ -33,7 +35,9 @@ pub mod core {
     pub use crate::checker::{check_module, check_semantic_module, check_surface};
     pub use crate::core_model::*;
     pub use crate::ir::*;
+    pub use crate::json_schema::*;
     pub use crate::module::{link_modules, load_modules, ModuleUnit};
+    pub use crate::schema::*;
 }
 
 // the high-level API, in the command line's vocabulary

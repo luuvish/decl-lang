@@ -1,6 +1,7 @@
 // Query entry points use shared executable programs and the value layer's
 // slots, dependency graph, reference rounds, binding, and diagnostics.
 import { Engine } from '../engine.ts';
+import type { Programs } from './programs.ts';
 import { sortDiags } from '../semantics.ts';
 import type { Env, Diag } from '../semantics.ts';
 import type { Expr, TypeAst } from '../ast.ts';
@@ -29,6 +30,12 @@ export interface QReport {
   outputs: { name: string; json: string }[];
   diagnostics: Diag[];
 }
+export type QEvalOptions = {
+  programs?: Programs | null;
+  track?: boolean;
+  tracePerConstraint?: boolean;
+};
+
 /** The settled values and report of the shared reference-round driver. */
 export interface RoundsResult {
   report: QReport;
@@ -40,6 +47,7 @@ function evalRounds(
   binds: BoundSpec[],
   mods: { env: Env }[],
   serializeOutputs: boolean,
+  options?: QEvalOptions,
 ): RoundsResult {
   const eng = Engine.evaluate(
     entry,
@@ -70,8 +78,11 @@ function evalRounds(
         );
     },
     () => entry.roots.values(),
-    false,
+    Boolean(options?.track),
     true,
+    null,
+    options?.programs ?? null,
+    Boolean(options?.tracePerConstraint),
   );
   eng.validateAll('');
   const diagnostics = sortDiags(entry.diagnostics.slice());
@@ -112,6 +123,7 @@ export function qevaluateUniverse(
   // Module consumers serialize only the requested roots in their requested
   // format. They need evaluated values and diagnostics, not discarded JSON.
   serializeOutputs = true,
+  options?: QEvalOptions,
 ): RoundsResult {
   const roots: RootSpec[] = mods.flatMap((m) =>
     m.env.outputs.map((o) => ({ name: o.name, expr: o.expr, type: o.type, menv: m.env })),
@@ -121,5 +133,5 @@ export function qevaluateUniverse(
     raw: b.raw,
     menv: (b.module ?? entry).env,
   }));
-  return evalRounds(entry.env, roots, bound, mods, serializeOutputs);
+  return evalRounds(entry.env, roots, bound, mods, serializeOutputs, options);
 }
