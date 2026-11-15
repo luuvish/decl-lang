@@ -127,7 +127,7 @@ fn eval_rounds(
             let decl = b.menv.inputs.borrow().get(&b.name).cloned();
             let Some((ty_ast, _)) = decl else { continue };
             let sc = Scope::new(&b.name, Some(b.menv.clone()));
-            match b.menv.resolve(&ty_ast, None) {
+            match b.menv.resolve_root_type(&format!("in:{}", b.name), &ty_ast) {
                 Ok(rt) => eng.bind_root(&b.name, RootSrc::Doc(b.raw.clone()), &rt, &sc),
                 Err(e) => entry.report(Diag::error(e, b.name.clone(), None)),
             }
@@ -136,7 +136,7 @@ fn eval_rounds(
             if !eng.should_bind_root(name) {
                 continue;
             }
-            let Ok(rt) = menv.resolve(ty_ast, None) else {
+            let Ok(rt) = menv.resolve_root_type(&format!("out:{name}"), ty_ast) else {
                 continue;
             };
             eng.bind_root(

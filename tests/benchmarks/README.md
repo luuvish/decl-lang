@@ -79,3 +79,32 @@ outputs on every measured iteration:
 - Python: `decl-py/.venv/bin/python decl-py/scripts/validator_bench.py`
 - Rust (`CoreValue`): `cargo run --release --example vbench`
 - Rust (`CoreValue` + `serde_json::Value`): `cargo run --release --features serde --example vbench`
+
+## Stage 3 state transition workload
+
+The config file [`transition.json`](transition.json) fixes the entity counts (`sizes: [50, 200]`),
+operations per sample (`steps: 5`; `1` for `concurrent_merge_disjoint`), warmups (`2`), and timed
+samples (`9`) for Stage 3 state transition verification across the compiled `transition-ir/v1`
+runners:
+
+- **Ledger incremental and relation cases** (`size` = `50` and `200`, `ops` = `5` except merge):
+  - `stutter_check_inc` / `stutter_check_full` — metadata/stuttering touch over unchanged `Account` entities, comparing `incremental: true` entity invariant skip against full re-check
+  - `single_apply_inc` / `single_apply_full` — single `transfer` transition executing precondition, `compute()`, frame policy, entity invariants, postconditions, and global invariants
+  - `trace_simulate_inc` / `trace_simulate_full` — 5-step `simulateTrace` sequence verified step-by-step against canonical state hashes and `StateDiff`
+  - `relation_frame_check` — relational transition (`kind: relation`, `adjust`) with strict `entities: [Account]`, `forbid_insert: [Account]`, `forbid_delete: [Account]` frame policy
+  - `concurrent_merge_disjoint` (`ops = 1`) — identity-aware 3-way `checkConcurrentMerge` (`disjoint_entity_merge`) over disjoint entity updates
+  - `serde_single_apply_inc` — Rust `serde_json::Value` (`IntoCoreValue`) boundary run (when built with `--features serde`)
+- **Topology DAG reordering case** (`GraphState`, `size` = `50` and `200`, `ops` = `5`):
+  - `reorder_invariant_inc` / `reorder_invariant_full` — moves one edge-adjacent `Node` without violating strictly increasing topological edge order, verifying incremental affected-entity invariant re-evaluation
+- **Compile reuse** (`size = 50`, `ops = 5`):
+  - `cached_transition` vs `uncached_transition` — amortizing `compileTransition` / `compile_transition` over repeated `apply` calls
+
+Every timed iteration verifies `ok`, canonical `beforeHash`/`afterHash`, `stuttering`, `diff` counts,
+merged hashes, and `incremental` vs full equivalence.
+
+Commands:
+
+- TypeScript: `node decl-ts/scripts/transition-bench.ts`
+- Python: `decl-py/.venv/bin/python decl-py/scripts/transition_bench.py`
+- Rust (`CoreValue`): `cargo run --release --example tbench`
+- Rust (`CoreValue` + `serde_json::Value`): `cargo run --release --features serde --example tbench`

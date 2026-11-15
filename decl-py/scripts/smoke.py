@@ -124,6 +124,75 @@ print(json.dumps({
         str(s2),
     )
 
+    stage3_prog = """
+import json, sys, decl
+from decl.schema import Assert, Expr, Type
+from decl.transition import Transition, state_hash, to_guard, to_reducer
+isolated = (
+    "decl.parse" not in sys.modules
+    and "decl._tree_sitter" not in sys.modules
+    and "tree_sitter" not in sys.modules
+)
+item = Type.Object({"id": Type.String(), "count": Type.Integer(minimum=0)}, name="Item")
+counter = Type.Object({"items": Type.Array(item)}, name="Counter")
+bump = Type.Object({"type": Type.Literal("bump"), "id": Type.String(), "delta": Type.Integer()}, name="Bump")
+contract = Transition.define(
+    name="SmokeCounter",
+    state=counter,
+    event=bump,
+    types={"Item": item, "Counter": counter, "Bump": bump},
+    identities=[Transition.identity(item, ["id"])],
+    entity_invariants=[Transition.monotonic(item, "count", "non_decreasing")],
+    transitions={
+        "bump": Transition.fn(
+            tag_field="type",
+            tag_value="bump",
+            event=bump,
+            preconditions=lambda c: [Assert("pos_delta", c.event.delta.ge(1))],
+            compute=lambda c: c.before.with_(
+                {
+                    "items": c.before.items.select(
+                        lambda it: Expr.if_(
+                            it.prop("id").eq(c.event.id),
+                            it.with_({"count": it.prop("count").add(c.event.delta)}),
+                            it,
+                        ),
+                        as_="it",
+                    )
+                }
+            ),
+        )
+    },
+)
+s0 = {"items": [{"id": "a", "count": 1}]}
+guard = to_guard(contract)
+reduce = to_reducer(contract)
+app = contract.apply(s0, {"type": "bump", "id": "a", "delta": 2})
+s1 = reduce(s0, {"type": "bump", "id": "a", "delta": 2})
+h0 = state_hash(s0, contract)
+h1 = state_hash(s1, contract)
+print(json.dumps({
+    "isolated": isolated,
+    "applied": app["ok"] and app["after_state"]["items"][0]["count"] == 3,
+    "guard_ok": guard(s0, {"type": "bump", "id": "a", "delta": 2}),
+    "guard_bad": guard(s0, {"type": "bump", "id": "a", "delta": 0}),
+    "count": s1["items"][0]["count"],
+    "hash_differs": len(h0) == 64 and h0 != h1,
+}))
+"""
+    r = sh(str(py), "-c", stage3_prog)
+    s3 = json.loads(r.stdout.strip() or "{}") if r.returncode == 0 else {}
+    check("stage3 imports without parser/_tree_sitter", s3.get("isolated") is True, r.stderr[-300:])
+    check(
+        "decl.transition compiles, applies, and adapts",
+        s3.get("applied") is True
+        and s3.get("guard_ok") is True
+        and s3.get("guard_bad") is False
+        and s3.get("count") == 3
+        and s3.get("hash_differs") is True,
+        str(s3) + r.stderr[-300:],
+    )
+
     # the version every manifest carries (make version), not a literal to forget at a release
     manifest = (HERE / "pyproject.toml").read_text()
     version = re.search(r'^version = "([^"]+)"', manifest, re.M).group(1)  # type: ignore[union-attr]

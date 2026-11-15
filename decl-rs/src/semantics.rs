@@ -1282,6 +1282,8 @@ pub struct Env {
     pub type_asts: RefCell<HashMap<String, Rc<TypeEntry>>>,
     /// resolved types, memoized
     pub type_memo: RefCell<HashMap<String, RT>>,
+    /// resolved anonymous root input/output types, memoized across repeated runs
+    pub(crate) root_type_memo: RefCell<FxHashMap<String, RT>>,
     /// the non-record aliases being resolved, to catch a reference back to one
     pub resolving: RefCell<HashSet<String>>,
     /// the placeholder an alias's inner reference took (§3.1)
@@ -1396,6 +1398,7 @@ impl Env {
         let env = Env {
             type_asts: RefCell::new(HashMap::new()),
             type_memo: RefCell::new(HashMap::new()),
+            root_type_memo: RefCell::new(FxHashMap::default()),
             resolving: RefCell::new(HashSet::new()),
             cyclic: RefCell::new(HashMap::new()),
             pattern_visiting: RefCell::new(vec![]),
@@ -1982,6 +1985,21 @@ impl Env {
     }
 
     // ---- type resolution ----
+    /// Resolve a root input/output type annotation, memoized by key when no module constants can vary.
+    pub fn resolve_root_type(self: &Rc<Env>, key: &str, ast: &TypeAst) -> Result<RT, String> {
+        if self.consts.borrow().is_empty() {
+            if let Some(hit) = self.root_type_memo.borrow().get(key).cloned() {
+                return Ok(hit);
+            }
+            let rt = self.resolve(ast, None)?;
+            self.root_type_memo
+                .borrow_mut()
+                .insert(key.to_string(), rt.clone());
+            return Ok(rt);
+        }
+        self.resolve(ast, None)
+    }
+
     /// Resolve a type annotation to a resolved type (§3), memoized under `name` for a named type.
     pub fn resolve(self: &Rc<Env>, ast: &TypeAst, name: Option<&str>) -> Result<RT, String> {
         Ok(match ast {

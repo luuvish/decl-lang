@@ -21,7 +21,7 @@ build, test or release.
 | [Rust runtime representation](#rust-runtime-representation) | What Rust code that embeds the low-level modules can and cannot rely on |
 | [Runtime diagnostics](#runtime-diagnostics) | The opt-in Cargo feature the record's attributions were taken with, field by field |
 | [History through 2026-09-10](#history-through-2026-09-10) | The optimizations from v0.3.0 to the query engine's completion, with their measurements |
-| [The record](#the-record) | Sections 1 to 50, dated, each with what was measured, under which rule, and where the evidence is |
+| [The record](#the-record) | Sections 1 to 51, dated, each with what was measured, under which rule, and where the evidence is |
 
 ## Where things stand
 
@@ -78,6 +78,7 @@ rule and limits are stated. None is a universal multiplier.
 | The same at the third size, after section 49 | peak footprint about 2,480 MiB, 2.3% to 2.8% below the step before; wall about 13 s, no visible difference | section 49 |
 | Stage 2 schema validators (`validator.json`), 1,000 nested `moltar` items, `auto` fast path vs `core` evaluator; `service_graph` (200 topologies) `CompiledModel` cache reuse | `parse_strict_auto` vs `core`: **106.56×** faster in TypeScript (0.807 vs 85.957 ms), **77.88×** in Python (5.833 vs 454.267 ms), **20.76×** in Rust `CoreValue` (1.094 vs 22.711 ms; `assert_strict` **110.25×** at 0.206 ms / 4.87M items/s); `CompiledModel` reuse **3.07×–4.04×** | [section 50](#50-stage-2-schema-validators-and-cross-library-comparisons-2026-11-15) |
 | External Stage 2 validator campaign (`compare.py` Series A one-shot CLI & Series B warm), `decl-lang` 0.4.7 vs TypeBox, Typia (`ttsc`), Zod, Pydantic v2, Serde | TS Series A wall **64.7–70.1 ms** (beats Zod 1.16–1.30× and TypeBox 1.38–1.50×, within 8–13% of AOT Typia); Python Series A **64.4–72.8 ms** (beats Pydantic 1.48–1.72×); Rust warm `CoreValue` check **5.11M/s** (vs `serde` 4.29M/s) | [section 50](#50-stage-2-schema-validators-and-cross-library-comparisons-2026-11-15) |
+| Stage 3 state transitions (`stutter_check` inc vs full / `serde` / `compile_reuse`, 5 ops) | N = 50: Rust `7.1 ms` (3.15×) / TS `12.1 ms` (5.93×) / Python `89.5 ms` (4.66×); N = 200: Rust `27.4 ms` (3.38×) / TS `40.1 ms` (7.07×) / Python `420.8 ms` (4.12×) | [section 51](#51-stage-3-state-transitions-and-incremental-stuttering-skip-benchmarks-2026-11-15) |
 
 Two readings the capacity work settled are worth carrying to any new
 measurement. Peak RSS is neither allocated bytes under compression nor live
@@ -117,8 +118,9 @@ The [development handbook](DEVELOPMENT.md#performance-measurements) states the
 policy and the synthetic driver; the
 [comparison runner](../tests/benchmarks/COMPARE.md) freezes commands and inputs,
 validates every result, alternates process order and keeps failures; the
-[benchmark drivers](../tests/benchmarks/README.md) time Session edits and Stage 2
-schema validation (`validator.json`) in the three implementations. What the record
+[benchmark drivers](../tests/benchmarks/README.md) time Session edits, Stage 2
+schema validation (`validator.json`), and Stage 3 state transitions
+(`transition.json`) in the three implementations. What the record
 adds:
 
 - Separate request latency, cumulative work, a storage census and whole-process
@@ -4672,3 +4674,101 @@ external libraries (`open_strips_extra = true`).
    construction on TS/Python invalid inputs, and interpreted relational graph
    passes vs static JS codegen. Full tables, versions, and raw JSON ledgers are
    stored in `../decl-analysis/stage2-compare/report.md`.
+
+---
+
+### 51. Stage 3 state transitions and incremental stuttering-skip benchmarks (2026-11-15)
+
+**Headline**: On the quiet Apple M1 Ultra host (Node `v24.21.0`, Python `3.12.14`, Rust `1.97.1`),
+the Stage 3 compiled `transition-ir/v1` engine executes incrementally in **7.1 ms** (Rust,
+`N = 50`, `5 ops`) / **27.4 ms** (`N = 200`, `5 ops`) for stuttering-skip checks, delivers
+**3.15x–3.38x** (Rust), **5.93x–7.07x** (TypeScript), and **4.12x–4.66x** (Python) incremental
+speedups over full invariant re-evaluation, keeps `serde_json::Value` FFI boundary overhead to
+**+3.5%–6.4%** on Rust `single_apply_inc`, and speeds up pre-compiled transition reuse by
+**1.72x–2.91x** across all three runtimes.
+
+**Workload and drivers**:
+
+- Config: [`tests/benchmarks/transition.json`](../tests/benchmarks/transition.json)
+  (`sizes: [50, 200]`, `steps: 5`, `warmups: 2`, `samples: 9`; `ops: 1` for
+  `concurrent_merge_disjoint`)
+- Drivers: `decl-ts/scripts/transition-bench.ts`, `decl-py/scripts/transition_bench.py`,
+  `decl-rs/examples/tbench.rs` (run sequentially with `--release` and `--release --features serde`)
+- Verification: every iteration checks `ok`, canonical SHA-256 hashes, `stuttering`, `StateDiff`
+  counts, 3-way merge states, and `incremental` vs full equivalence.
+
+#### `size = 50` (medians across 9 samples; `5 ops` except `concurrent_merge_disjoint = 1 op`)
+
+| Mode | Rust `CoreValue` (ms / ops/s) | TypeScript (ms / ops/s) | Python (ms / ops/s) |
+| --- | ---: | ---: | ---: |
+| `stutter_check_inc` | **7.142 ms** (700.1) | **12.125 ms** (412.4) | **89.492 ms** (55.9) |
+| `stutter_check_full` | 22.530 ms (221.9) | 71.862 ms (69.6) | 417.383 ms (12.0) |
+| `stutter_check` speedup | **3.15x** | **5.93x** | **4.66x** |
+| `reorder_invariant_inc` | **13.816 ms** (361.9) | **18.320 ms** (272.9) | **137.283 ms** (36.4) |
+| `reorder_invariant_full` | 24.331 ms (205.5) | 71.521 ms (69.9) | 459.285 ms (10.9) |
+| `reorder_invariant` speedup | **1.76x** | **3.90x** | **3.35x** |
+| `single_apply_inc` | **22.896 ms** (218.4) | **30.454 ms** (164.2) | **300.930 ms** (16.6) |
+| `single_apply_full` | 31.907 ms (156.7) | 82.582 ms (60.5) | 578.304 ms (8.6) |
+| `single_apply` speedup | **1.39x** | **2.71x** | **1.92x** |
+| `trace_simulate_inc` | **25.914 ms** (192.9) | **37.314 ms** (134.0) | **397.213 ms** (12.6) |
+| `trace_simulate_full` | 32.296 ms (154.8) | 86.140 ms (58.0) | 694.270 ms (7.2) |
+| `trace_simulate` speedup | **1.25x** | **2.31x** | **1.75x** |
+| `relation_frame_check` | 27.156 ms (184.1) | 33.968 ms (147.2) | 343.078 ms (14.6) |
+| `concurrent_merge_disjoint` (1 op) | 7.096 ms (140.9) | 8.540 ms (117.1) | 42.627 ms (23.5) |
+| `compile_reuse` (`cached_transition`) | **29.493 ms** (169.5) | **29.393 ms** (170.1) | **356.504 ms** (14.0) |
+| `compile_reuse` (`uncached_transition`) | 75.220 ms (66.5) | 85.588 ms (58.4) | 614.312 ms (8.1) |
+| `compile_reuse` speedup | **2.55x** | **2.91x** | **1.72x** |
+
+#### `size = 200` (medians across 9 samples; `5 ops` except `concurrent_merge_disjoint = 1 op`)
+
+| Mode | Rust `CoreValue` (ms / ops/s) | TypeScript (ms / ops/s) | Python (ms / ops/s) |
+| --- | ---: | ---: | ---: |
+| `stutter_check_inc` | **27.376 ms** (182.6) | **40.052 ms** (124.8) | **420.768 ms** (11.9) |
+| `stutter_check_full` | 92.400 ms (54.1) | 283.264 ms (17.7) | 1,735.570 ms (2.9) |
+| `stutter_check` speedup | **3.38x** | **7.07x** | **4.12x** |
+| `reorder_invariant_inc` | **46.809 ms** (106.8) | **72.558 ms** (68.9) | **668.415 ms** (7.5) |
+| `reorder_invariant_full` | 91.821 ms (54.5) | 287.674 ms (17.4) | 1,752.989 ms (2.9) |
+| `reorder_invariant` speedup | **1.96x** | **3.96x** | **2.62x** |
+| `single_apply_inc` | **83.129 ms** (60.1) | **108.977 ms** (45.9) | **1,357.861 ms** (3.7) |
+| `single_apply_full` | 122.267 ms (40.9) | 325.355 ms (15.4) | 2,498.629 ms (2.0) |
+| `single_apply` speedup | **1.47x** | **2.99x** | **1.84x** |
+| `trace_simulate_inc` | **100.448 ms** (49.8) | **134.495 ms** (37.2) | **1,523.828 ms** (3.3) |
+| `trace_simulate_full` | 125.912 ms (39.7) | 335.227 ms (14.9) | 2,564.250 ms (1.9) |
+| `trace_simulate` speedup | **1.25x** | **2.49x** | **1.68x** |
+| `relation_frame_check` | 91.176 ms (54.8) | 121.419 ms (41.2) | 1,248.822 ms (4.0) |
+| `concurrent_merge_disjoint` (1 op) | 24.734 ms (40.4) | 30.669 ms (32.6) | 162.991 ms (6.1) |
+
+#### Rust `--features serde` boundary (`serde_json::Value` vs `CoreValue`, 5 ops)
+
+In the `--features serde` run on the same quiet host:
+
+| Size | `single_apply_inc` (`CoreValue`) | `serde_single_apply_inc` (`serde_json::Value`) | Serde delta |
+| ---: | ---: | ---: | ---: |
+| `50` | 24.454 ms (204.5 ops/s) | 25.310 ms (197.5 ops/s) | +0.856 ms (+3.5%) |
+| `200` | 78.994 ms (63.3 ops/s) | 84.028 ms (59.5 ops/s) | +5.034 ms (+6.4%) |
+
+#### `decl-rs` quadratic collector & lazy projection fixes
+
+The initial `tbench` run uncovered a monotonic slowdown across repeated transition calls in
+`decl-rs` (`+35 ms/sample` at `N = 50`, `+560 ms/sample` at `N = 200`). Five targeted changes in the
+Rust engine eliminated sample drift completely (all 9 samples flat across every mode) while keeping
+100% byte-identical parity:
+
+1. [`decl-rs/src/qengine/programs.rs`](../decl-rs/src/qengine/programs.rs): changed
+   `Programs::schemas` from strong `RT` to `Weak<Ty>` keys with live `strong_count() > 0` pruning
+   so inline record output schemas (`output __result: { assert ... }`) no longer pin expired `RT`
+   graphs in `lifetime::TRACKED`.
+2. [`decl-rs/src/semantics.rs`](../decl-rs/src/semantics.rs) and
+   [`decl-rs/src/semantics/lifetime.rs`](../decl-rs/src/semantics/lifetime.rs): added
+   `Env::resolve_root_type` memoization for anonymous root types (traced and cleared in
+   `lifetime.rs`), called by `qeval::eval_rounds` and `module::run_universe_with_options`.
+3. [`decl-rs/src/core_model.rs`](../decl-rs/src/core_model.rs): added `ResetUniverseGuard` in
+   `CompiledModel` so retained universe roots and evaluator maps release immediately at call exit
+   (before the active `EngineGuard` collects cycles), rather than staying live while idle.
+4. [`decl-rs/src/transition.rs`](../decl-rs/src/transition.rs): placed outer `EngineGuard` scopes
+   on `to_canonical_state_core_value`, `validate_state`, `diff`, `check_invariants`, `apply`,
+   `check`, `simulate_trace`, `check_trace`, `check_concurrent_merge`, `to_guard`, and
+   `compile_transition_validated` so multi-model calls coalesce into one cycle collection.
+5. [`decl-rs/src/transition.rs`](../decl-rs/src/transition.rs): switched `ValidatedSnapshot`
+   `projected_state` and `entities_map` to lazy on-demand construction and moved snapshot
+   projections out of per-entity loops in `eval_entity_invariants`.

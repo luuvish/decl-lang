@@ -5734,11 +5734,87 @@ struct CompiledStateInvariantRuntime {
     include_diff: bool,
 }
 
+type EntityViewMap = HashMap<String, HashMap<String, CoreValue>>;
+
 #[derive(Clone)]
 struct ValidatedSnapshot {
     bound_core: CoreValue,
     hash: String,
     index: Rc<SnapshotEntityIndex>,
+    scope: &'static str,
+    projected_state: Rc<RefCell<Option<CoreValue>>>,
+    entities_map: Rc<RefCell<Option<CoreValue>>>,
+    view_by_type: Rc<RefCell<Option<Rc<EntityViewMap>>>>,
+}
+
+impl ValidatedSnapshot {
+    fn new(
+        bound_core: CoreValue,
+        hash: String,
+        index: Rc<SnapshotEntityIndex>,
+        scope: &'static str,
+    ) -> Self {
+        Self {
+            bound_core,
+            hash,
+            index,
+            scope,
+            projected_state: Rc::new(RefCell::new(None)),
+            entities_map: Rc::new(RefCell::new(None)),
+            view_by_type: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    fn projected_state(&self, root_type: &IrType, types: &IndexMap<String, IrType>) -> CoreValue {
+        if let Some(hit) = self.projected_state.borrow().as_ref() {
+            return hit.clone();
+        }
+        let proj = build_projected_core_value(
+            &self.bound_core,
+            Some(root_type),
+            types,
+            &self.index.by_path,
+            self.scope,
+            false,
+        );
+        *self.projected_state.borrow_mut() = Some(proj.clone());
+        proj
+    }
+
+    fn entities_map(&self, topo_order: &[String], types: &IndexMap<String, IrType>) -> CoreValue {
+        if let Some(hit) = self.entities_map.borrow().as_ref() {
+            return hit.clone();
+        }
+        let map = build_entities_map_core_value(&self.index, topo_order, types, self.scope);
+        *self.entities_map.borrow_mut() = Some(map.clone());
+        map
+    }
+
+    fn view_by_type(
+        &self,
+        topo_order: &[String],
+        types: &IndexMap<String, IrType>,
+    ) -> Rc<EntityViewMap> {
+        if let Some(hit) = self.view_by_type.borrow().as_ref() {
+            return hit.clone();
+        }
+        let ents = self.entities_map(topo_order, types);
+        let mut out = HashMap::new();
+        if let CoreValue::Object(types_entries) = ents {
+            for (t_name, t_val) in types_entries {
+                let mut m = HashMap::new();
+                if let CoreValue::Object(key_entries) = t_val {
+                    for (k, v) in key_entries {
+                        m.insert(k, v);
+                    }
+                }
+                out.insert(t_name, m);
+            }
+        }
+        let rc = Rc::new(out);
+        *self.view_by_type.borrow_mut() = Some(rc.clone());
+        rc
+    }
 }
 
 struct CompiledTransitionInner {
@@ -5840,6 +5916,7 @@ impl CompiledTransition {
 
     /// Materialize defaults/derived fields of `state` via `state_model`, returning canonical [`CoreValue`].
     pub fn to_canonical_state_core_value(&self, state: impl IntoCoreValue) -> CoreValue {
+        let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
         let raw = coerce_core_for_ir_type(
             state.into_core_value(),
             Some(&self.inner.state_root_type),
@@ -5972,11 +6049,7 @@ impl CompiledTransition {
             Ok(j) => sha256_hex(&j),
             Err(_) => String::new(),
         };
-        let snap = ValidatedSnapshot {
-            bound_core,
-            hash,
-            index,
-        };
+        let snap = ValidatedSnapshot::new(bound_core, hash, index, scope);
         if incremental && sorted.is_empty() {
             let mut cache = self.inner.validated_cache.borrow_mut();
             if cache.len() > MAX_CACHE_ENTRIES {
@@ -5993,6 +6066,7 @@ impl CompiledTransition {
         state: impl IntoCoreValue,
         options: Option<&ValidateStateOptions>,
     ) -> ValidateStateResult<CoreValue> {
+        let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
         let allow_derived = options
             .and_then(|o| o.allow_derived_fields)
             .unwrap_or(false);
@@ -6041,6 +6115,7 @@ impl CompiledTransition {
 
     /// Compute the identity-aware structural diff between `before` and `after`.
     pub fn diff(&self, before: impl IntoCoreValue, after: impl IntoCoreValue) -> StateDiff {
+        let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
         let (b_snap, b_issues, _) = self.bind_and_validate_snapshot(
             before.into_core_value(),
             TransitionPhase::BeforeState,
@@ -6268,7 +6343,6 @@ impl CompiledTransition {
         tr: &CompiledTransitionRuntime,
         before_snap: &ValidatedSnapshot,
         bound_event: Option<&CoreValue>,
-        before_entities: &CoreValue,
         diff: &StateDiff,
     ) -> Vec<TransitionIssue> {
         let Some(ref frame) = tr.def.frame else {
@@ -6310,7 +6384,10 @@ impl CompiledTransition {
                 if let Some(ev) = bound_event {
                     inputs.insert("event".into(), ev.clone());
                 }
-                inputs.insert("before_entities".into(), before_entities.clone());
+                inputs.insert(
+                    "before_entities".into(),
+                    before_snap.entities_map(&self.inner.topo_order, &self.inner.state_types),
+                );
                 let key_res = eval_model(keys_model, inputs, vec!["__keys".into()]);
                 for d in &key_res.diagnostics {
                     issues.push(core_diag_to_phase_issue(
@@ -6500,39 +6577,18 @@ impl CompiledTransition {
         issues
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_entity_invariants(
         &self,
         before_snap: &ValidatedSnapshot,
         after_snap: &ValidatedSnapshot,
         diff: &StateDiff,
-        before_entities: &CoreValue,
-        after_entities: &CoreValue,
-        diff_core: &CoreValue,
+        diff_core: &mut Option<CoreValue>,
         incremental: bool,
     ) -> Vec<TransitionIssue> {
         if self.inner.entity_invariants.is_empty() {
             return Vec::new();
         }
         let mut issues = Vec::new();
-
-        let extract_view_map = |ents: &CoreValue| -> HashMap<String, HashMap<String, CoreValue>> {
-            let mut out = HashMap::new();
-            if let CoreValue::Object(types_entries) = ents {
-                for (t_name, t_val) in types_entries {
-                    let mut m = HashMap::new();
-                    if let CoreValue::Object(key_entries) = t_val {
-                        for (k, v) in key_entries {
-                            m.insert(k.clone(), v.clone());
-                        }
-                    }
-                    out.insert(t_name.clone(), m);
-                }
-            }
-            out
-        };
-        let b_view_by_type = extract_view_map(before_entities);
-        let a_view_by_type = extract_view_map(after_entities);
 
         for (idx, ei) in self.inner.entity_invariants.iter().enumerate() {
             match ei {
@@ -6592,6 +6648,10 @@ impl CompiledTransition {
                             );
                             let mut id_out = rule_id.clone();
                             if let Some(dm) = diag_model {
+                                let b_view_by_type = before_snap
+                                    .view_by_type(&self.inner.topo_order, &self.inner.state_types);
+                                let a_view_by_type = after_snap
+                                    .view_by_type(&self.inner.topo_order, &self.inner.state_types);
                                 let mut inputs = IndexMap::new();
                                 inputs.insert("before".into(), before_snap.bound_core.clone());
                                 inputs.insert("after".into(), after_snap.bound_core.clone());
@@ -6680,6 +6740,10 @@ impl CompiledTransition {
                         if incremental && *reflexive && item.is_some_and(|it| !it.modified) {
                             continue;
                         }
+                        let b_view_by_type = before_snap
+                            .view_by_type(&self.inner.topo_order, &self.inner.state_types);
+                        let a_view_by_type = after_snap
+                            .view_by_type(&self.inner.topo_order, &self.inner.state_types);
                         let Some(b_view) = b_view_by_type.get(t_name).and_then(|m| m.get(key))
                         else {
                             continue;
@@ -6786,9 +6850,49 @@ impl CompiledTransition {
                             .unwrap_or_default(),
                         _ => Vec::new(),
                     };
+                    if keys.is_empty() {
+                        continue;
+                    }
                     keys.sort();
                     let fallback_id =
                         format!("{}.{t_name}.{}", self.inner.envelope.name, spec.name());
+                    let b_view_by_type =
+                        before_snap.view_by_type(&self.inner.topo_order, &self.inner.state_types);
+                    let a_view_by_type =
+                        after_snap.view_by_type(&self.inner.topo_order, &self.inner.state_types);
+                    let before_proj = include_before.then(|| {
+                        before_snap
+                            .projected_state(&self.inner.state_root_type, &self.inner.state_types)
+                    });
+                    let after_proj = include_after.then(|| {
+                        after_snap
+                            .projected_state(&self.inner.state_root_type, &self.inner.state_types)
+                    });
+                    let (before_entities_val, after_entities_val) = if *include_entities {
+                        (
+                            Some(
+                                before_snap
+                                    .entities_map(&self.inner.topo_order, &self.inner.state_types),
+                            ),
+                            Some(
+                                after_snap
+                                    .entities_map(&self.inner.topo_order, &self.inner.state_types),
+                            ),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    let diff_val = if *include_diff {
+                        Some(
+                            diff_core
+                                .get_or_insert_with(|| {
+                                    diff_to_core_value(diff, &self.inner.topo_order)
+                                })
+                                .clone(),
+                        )
+                    } else {
+                        None
+                    };
 
                     for key in keys {
                         let b_ent = b_idx.and_then(|m| m.get(&key));
@@ -6851,27 +6955,11 @@ impl CompiledTransition {
 
                         let mut inputs = IndexMap::new();
                         let ty_meta = self.inner.state_types.get(t_name);
-                        if *include_before {
-                            let proj = build_projected_core_value(
-                                &before_snap.bound_core,
-                                Some(&self.inner.state_root_type),
-                                &self.inner.state_types,
-                                &before_snap.index.by_path,
-                                "before",
-                                false,
-                            );
-                            inputs.insert("before".into(), proj);
+                        if let Some(ref proj) = before_proj {
+                            inputs.insert("before".into(), proj.clone());
                         }
-                        if *include_after {
-                            let proj = build_projected_core_value(
-                                &after_snap.bound_core,
-                                Some(&self.inner.state_root_type),
-                                &self.inner.state_types,
-                                &after_snap.index.by_path,
-                                "after",
-                                false,
-                            );
-                            inputs.insert("after".into(), proj);
+                        if let Some(ref proj) = after_proj {
+                            inputs.insert("after".into(), proj.clone());
                         }
                         if !matches!(spec, TransitionEntityInvariant::OnAdded { .. }) {
                             if let Some(bv) = b_view {
@@ -6922,12 +7010,12 @@ impl CompiledTransition {
                                 );
                             }
                         }
-                        if *include_entities {
-                            inputs.insert("before_entities".into(), before_entities.clone());
-                            inputs.insert("after_entities".into(), after_entities.clone());
+                        if let (Some(be), Some(ae)) = (&before_entities_val, &after_entities_val) {
+                            inputs.insert("before_entities".into(), be.clone());
+                            inputs.insert("after_entities".into(), ae.clone());
                         }
-                        if *include_diff {
-                            inputs.insert("diff".into(), diff_core.clone());
+                        if let Some(ref dc) = diff_val {
+                            inputs.insert("diff".into(), dc.clone());
                         }
 
                         let eres = eval_model(model, inputs, vec!["__result".into()]);
@@ -6987,50 +7075,48 @@ impl CompiledTransition {
         &self,
         before_snap: &ValidatedSnapshot,
         after_snap: &ValidatedSnapshot,
-        before_entities: &CoreValue,
-        after_entities: &CoreValue,
-        diff_core: &CoreValue,
+        diff: &StateDiff,
+        diff_core: &mut Option<CoreValue>,
         tr: Option<&CompiledTransitionRuntime>,
         bound_event: Option<&CoreValue>,
         run_postconditions: bool,
     ) -> Vec<TransitionIssue> {
         let mut issues = Vec::new();
-        let before_proj = || {
-            build_projected_core_value(
-                &before_snap.bound_core,
-                Some(&self.inner.state_root_type),
-                &self.inner.state_types,
-                &before_snap.index.by_path,
-                "before",
-                false,
-            )
-        };
-        let after_proj = || {
-            build_projected_core_value(
-                &after_snap.bound_core,
-                Some(&self.inner.state_root_type),
-                &self.inner.state_types,
-                &after_snap.index.by_path,
-                "after",
-                false,
-            )
-        };
 
         if run_postconditions {
             if let Some(tr_rt) = tr {
                 if let Some(ref post_model) = tr_rt.postcondition_model {
                     let mut inputs = IndexMap::new();
-                    inputs.insert("before".into(), before_proj());
-                    inputs.insert("after".into(), after_proj());
+                    inputs.insert(
+                        "before".into(),
+                        before_snap
+                            .projected_state(&self.inner.state_root_type, &self.inner.state_types),
+                    );
+                    inputs.insert(
+                        "after".into(),
+                        after_snap
+                            .projected_state(&self.inner.state_root_type, &self.inner.state_types),
+                    );
                     if let Some(ev) = bound_event {
                         inputs.insert("event".into(), ev.clone());
                     }
                     if tr_rt.include_entities_in_post {
-                        inputs.insert("before_entities".into(), before_entities.clone());
-                        inputs.insert("after_entities".into(), after_entities.clone());
+                        inputs.insert(
+                            "before_entities".into(),
+                            before_snap
+                                .entities_map(&self.inner.topo_order, &self.inner.state_types),
+                        );
+                        inputs.insert(
+                            "after_entities".into(),
+                            after_snap
+                                .entities_map(&self.inner.topo_order, &self.inner.state_types),
+                        );
                     }
                     if tr_rt.include_diff_in_post {
-                        inputs.insert("diff".into(), diff_core.clone());
+                        let dc = diff_core
+                            .get_or_insert_with(|| diff_to_core_value(diff, &self.inner.topo_order))
+                            .clone();
+                        inputs.insert("diff".into(), dc);
                     }
                     let res = eval_model(post_model, inputs, vec!["__result".into()]);
                     let scope_prefix = format!("{}.{}", self.inner.envelope.name, tr_rt.def.name);
@@ -7052,14 +7138,29 @@ impl CompiledTransition {
 
         if let Some(ref si) = self.inner.state_invariant {
             let mut inputs = IndexMap::new();
-            inputs.insert("before".into(), before_proj());
-            inputs.insert("after".into(), after_proj());
+            inputs.insert(
+                "before".into(),
+                before_snap.projected_state(&self.inner.state_root_type, &self.inner.state_types),
+            );
+            inputs.insert(
+                "after".into(),
+                after_snap.projected_state(&self.inner.state_root_type, &self.inner.state_types),
+            );
             if si.include_entities {
-                inputs.insert("before_entities".into(), before_entities.clone());
-                inputs.insert("after_entities".into(), after_entities.clone());
+                inputs.insert(
+                    "before_entities".into(),
+                    before_snap.entities_map(&self.inner.topo_order, &self.inner.state_types),
+                );
+                inputs.insert(
+                    "after_entities".into(),
+                    after_snap.entities_map(&self.inner.topo_order, &self.inner.state_types),
+                );
             }
             if si.include_diff {
-                inputs.insert("diff".into(), diff_core.clone());
+                let dc = diff_core
+                    .get_or_insert_with(|| diff_to_core_value(diff, &self.inner.topo_order))
+                    .clone();
+                inputs.insert("diff".into(), dc);
             }
             let res = eval_model(&si.model, inputs, vec!["__result".into()]);
             for d in &res.diagnostics {
@@ -7086,6 +7187,7 @@ impl CompiledTransition {
         after: impl IntoCoreValue,
         options: Option<&CheckInvariantsOptions>,
     ) -> TransitionResult<CoreValue> {
+        let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
         let incremental = options.and_then(|o| o.incremental).unwrap_or(true);
         let (b_snap, b_issues, portable_b) = self.bind_and_validate_snapshot(
             before.into_core_value(),
@@ -7130,36 +7232,21 @@ impl CompiledTransition {
             &self.inner.state_types,
             Vec::new(),
         );
-        let before_entities = build_entities_map_core_value(
-            &bs.index,
-            &self.inner.topo_order,
-            &self.inner.state_types,
-            "before",
-        );
-        let after_entities = build_entities_map_core_value(
-            &asnap.index,
-            &self.inner.topo_order,
-            &self.inner.state_types,
-            "after",
-        );
-        let diff_core = diff_to_core_value(&diff, &self.inner.topo_order);
+        let mut diff_core = None;
 
         let mut all_issues = early;
         all_issues.extend(self.eval_entity_invariants(
             &bs,
             &asnap,
             &diff,
-            &before_entities,
-            &after_entities,
-            &diff_core,
+            &mut diff_core,
             incremental,
         ));
         all_issues.extend(self.eval_post_and_state_invariants(
             &bs,
             &asnap,
-            &before_entities,
-            &after_entities,
-            &diff_core,
+            &diff,
+            &mut diff_core,
             None,
             None,
             false,
@@ -7189,7 +7276,6 @@ impl CompiledTransition {
         b_snap: &ValidatedSnapshot,
         tr: &CompiledTransitionRuntime,
         bound_event: Option<&CoreValue>,
-        before_entities: &CoreValue,
         incremental: bool,
     ) -> (bool, Option<ValidatedSnapshot>, Vec<TransitionIssue>, bool) {
         let mut issues = Vec::new();
@@ -7199,20 +7285,16 @@ impl CompiledTransition {
             let mut inputs = IndexMap::new();
             inputs.insert(
                 "before".into(),
-                build_projected_core_value(
-                    &b_snap.bound_core,
-                    Some(&self.inner.state_root_type),
-                    &self.inner.state_types,
-                    &b_snap.index.by_path,
-                    "before",
-                    false,
-                ),
+                b_snap.projected_state(&self.inner.state_root_type, &self.inner.state_types),
             );
             if let Some(ev) = bound_event {
                 inputs.insert("event".into(), ev.clone());
             }
             if tr.include_before_entities_in_pre {
-                inputs.insert("before_entities".into(), before_entities.clone());
+                inputs.insert(
+                    "before_entities".into(),
+                    b_snap.entities_map(&self.inner.topo_order, &self.inner.state_types),
+                );
             }
             let res = eval_model(pre_model, inputs, vec!["__result".into()]);
             portable = portable && res.portable;
@@ -7240,20 +7322,16 @@ impl CompiledTransition {
         let mut comp_inputs = IndexMap::new();
         comp_inputs.insert(
             "before".into(),
-            build_projected_core_value(
-                &b_snap.bound_core,
-                Some(&self.inner.state_root_type),
-                &self.inner.state_types,
-                &b_snap.index.by_path,
-                "before",
-                false,
-            ),
+            b_snap.projected_state(&self.inner.state_root_type, &self.inner.state_types),
         );
         if let Some(ev) = bound_event {
             comp_inputs.insert("event".into(), ev.clone());
         }
         if tr.include_before_entities_in_compute {
-            comp_inputs.insert("before_entities".into(), before_entities.clone());
+            comp_inputs.insert(
+                "before_entities".into(),
+                b_snap.entities_map(&self.inner.topo_order, &self.inner.state_types),
+            );
         }
         let comp_res = eval_model(comp_model, comp_inputs, vec!["__result".into()]);
         portable = portable && comp_res.portable;
@@ -7298,6 +7376,7 @@ impl CompiledTransition {
         event: impl IntoCoreValue,
         options: Option<&ApplyTransitionOptions>,
     ) -> TransitionResult<CoreValue> {
+        let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
         let incremental = options.and_then(|o| o.incremental).unwrap_or(true);
         let tr_override = options.and_then(|o| o.transition.as_deref());
 
@@ -7380,20 +7459,8 @@ impl CompiledTransition {
             };
         }
 
-        let before_entities = build_entities_map_core_value(
-            &bs.index,
-            &self.inner.topo_order,
-            &self.inner.state_types,
-            "before",
-        );
-        let (comp_ok, comp_snap_opt, comp_issues, comp_portable) = self
-            .run_precondition_and_compute(
-                &bs,
-                tr,
-                bound_ev.as_ref(),
-                &before_entities,
-                incremental,
-            );
+        let (comp_ok, comp_snap_opt, comp_issues, comp_portable) =
+            self.run_precondition_and_compute(&bs, tr, bound_ev.as_ref(), incremental);
         early.extend(comp_issues);
         if !comp_ok || comp_snap_opt.is_none() {
             let (issues, errors, warnings, infos) = slice_issues(early);
@@ -7424,37 +7491,22 @@ impl CompiledTransition {
             &self.inner.state_types,
             Vec::new(),
         );
-        let after_entities = build_entities_map_core_value(
-            &asnap.index,
-            &self.inner.topo_order,
-            &self.inner.state_types,
-            "after",
-        );
-        let diff_core = diff_to_core_value(&diff, &self.inner.topo_order);
+        let mut diff_core: Option<CoreValue> = None;
 
         let mut all_issues = early;
-        all_issues.extend(self.eval_frame_policy(
-            tr,
-            &bs,
-            bound_ev.as_ref(),
-            &before_entities,
-            &diff,
-        ));
+        all_issues.extend(self.eval_frame_policy(tr, &bs, bound_ev.as_ref(), &diff));
         all_issues.extend(self.eval_entity_invariants(
             &bs,
             &asnap,
             &diff,
-            &before_entities,
-            &after_entities,
-            &diff_core,
+            &mut diff_core,
             incremental,
         ));
         all_issues.extend(self.eval_post_and_state_invariants(
             &bs,
             &asnap,
-            &before_entities,
-            &after_entities,
-            &diff_core,
+            &diff,
+            &mut diff_core,
             Some(tr),
             bound_ev.as_ref(),
             true,
@@ -7487,6 +7539,7 @@ impl CompiledTransition {
         after: impl IntoCoreValue,
         options: Option<&CheckTransitionOptions>,
     ) -> TransitionResult<CoreValue> {
+        let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
         let incremental = options.and_then(|o| o.incremental).unwrap_or(true);
         let enforce_det = options
             .and_then(|o| o.enforce_deterministic_match)
@@ -7541,20 +7594,8 @@ impl CompiledTransition {
             };
         }
 
-        let before_entities = build_entities_map_core_value(
-            &bs.index,
-            &self.inner.topo_order,
-            &self.inner.state_types,
-            "before",
-        );
-        let (comp_ok, comp_snap_opt, comp_issues, comp_portable) = self
-            .run_precondition_and_compute(
-                &bs,
-                tr,
-                bound_ev.as_ref(),
-                &before_entities,
-                incremental,
-            );
+        let (comp_ok, comp_snap_opt, comp_issues, comp_portable) =
+            self.run_precondition_and_compute(&bs, tr, bound_ev.as_ref(), incremental);
         early.extend(comp_issues);
         if !comp_ok {
             let (issues, errors, warnings, infos) = slice_issues(early);
@@ -7653,37 +7694,22 @@ impl CompiledTransition {
             &self.inner.state_types,
             Vec::new(),
         );
-        let after_entities = build_entities_map_core_value(
-            &asnap.index,
-            &self.inner.topo_order,
-            &self.inner.state_types,
-            "after",
-        );
-        let diff_core = diff_to_core_value(&diff, &self.inner.topo_order);
+        let mut diff_core: Option<CoreValue> = None;
 
         let mut all_issues = early;
-        all_issues.extend(self.eval_frame_policy(
-            tr,
-            &bs,
-            bound_ev.as_ref(),
-            &before_entities,
-            &diff,
-        ));
+        all_issues.extend(self.eval_frame_policy(tr, &bs, bound_ev.as_ref(), &diff));
         all_issues.extend(self.eval_entity_invariants(
             &bs,
             &asnap,
             &diff,
-            &before_entities,
-            &after_entities,
-            &diff_core,
+            &mut diff_core,
             incremental,
         ));
         all_issues.extend(self.eval_post_and_state_invariants(
             &bs,
             &asnap,
-            &before_entities,
-            &after_entities,
-            &diff_core,
+            &diff,
+            &mut diff_core,
             Some(tr),
             bound_ev.as_ref(),
             true,
@@ -7715,6 +7741,7 @@ impl CompiledTransition {
         steps: Vec<TraceStepInput>,
         options: Option<&SimulateTraceOptions>,
     ) -> TraceResult<CoreValue> {
+        let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
         let incremental = options.and_then(|o| o.incremental).unwrap_or(true);
         let stop_on_error = options.and_then(|o| o.stop_on_error).unwrap_or(true);
         let max_steps = options.and_then(|o| o.max_steps).unwrap_or(steps.len());
@@ -7825,6 +7852,7 @@ impl CompiledTransition {
         steps: Vec<TraceStepInput>,
         options: Option<&CheckTraceOptions>,
     ) -> TraceResult<CoreValue> {
+        let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
         let incremental = options.and_then(|o| o.incremental).unwrap_or(true);
         let enforce_det = options
             .and_then(|o| o.enforce_deterministic_match)
@@ -7949,6 +7977,7 @@ impl CompiledTransition {
         right: impl IntoCoreValue,
         options: Option<&CheckConcurrentMergeOptions>,
     ) -> MergeCheckResult<CoreValue> {
+        let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
         let policy = options
             .and_then(|o| o.policy)
             .unwrap_or(MergePolicy::DisjointEntityMerge);
@@ -8342,6 +8371,7 @@ impl CompiledTransition {
     ) -> impl Fn(CoreValue, CoreValue) -> bool {
         let compiled = self.clone();
         move |state, event| {
+            let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
             let (b_snap, b_issues, _) = compiled.bind_and_validate_snapshot(
                 state,
                 TransitionPhase::BeforeState,
@@ -8368,14 +8398,7 @@ impl CompiledTransition {
             let mut inputs = IndexMap::new();
             inputs.insert(
                 "before".into(),
-                build_projected_core_value(
-                    &bs.bound_core,
-                    Some(&compiled.inner.state_root_type),
-                    &compiled.inner.state_types,
-                    &bs.index.by_path,
-                    "before",
-                    false,
-                ),
+                bs.projected_state(&compiled.inner.state_root_type, &compiled.inner.state_types),
             );
             if let Some(ev) = bound_ev {
                 inputs.insert("event".into(), ev);
@@ -8383,12 +8406,7 @@ impl CompiledTransition {
             if tr.include_before_entities_in_pre {
                 inputs.insert(
                     "before_entities".into(),
-                    build_entities_map_core_value(
-                        &bs.index,
-                        &compiled.inner.topo_order,
-                        &compiled.inner.state_types,
-                        "before",
-                    ),
+                    bs.entities_map(&compiled.inner.topo_order, &compiled.inner.state_types),
                 );
             }
             let res = eval_model(pre_model, inputs, vec!["__result".into()]);
@@ -9565,6 +9583,7 @@ fn compile_transition_validated(
     parsed_env: TransitionIrEnvelope,
     options: Option<&TransitionCompileOptions>,
 ) -> Result<CompiledTransition, TransitionError> {
+    let _gc_scope = crate::semantics::lifetime::EngineGuard::new();
     let allow_ext = options
         .map(|o| o.allow_extensions.as_slice())
         .unwrap_or(&[]);

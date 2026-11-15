@@ -92,7 +92,7 @@ pub struct Programs {
     expressions: Cache,
     callees: Cache,
     navigations: Cache,
-    schemas: RefCell<FxHashMap<usize, (RT, Rc<Schema>)>>,
+    schemas: RefCell<FxHashMap<usize, (Weak<Ty>, Rc<Schema>)>>,
     /// Number of distinct expression programs compiled.
     pub compiled: Cell<usize>,
     /// Number of distinct schema plans compiled.
@@ -104,7 +104,7 @@ impl Programs {
         let schemas = self.schemas.borrow();
         let schema = schemas
             .get(&(Rc::as_ptr(rt) as usize))
-            .map(|(_, schema)| schema);
+            .and_then(|(w, schema)| (w.strong_count() > 0).then_some(schema));
         if let Some(order) = schema.and_then(|schema| schema.entry_order.borrow().upgrade()) {
             if order.len() == entries.len()
                 && order
@@ -125,8 +125,8 @@ impl Programs {
     pub(crate) fn schema(&self, rt: &RT) -> Rc<Schema> {
         let id = Rc::as_ptr(rt) as usize;
         let source = rec_members(rt);
-        if let Some((_, hit)) = self.schemas.borrow().get(&id) {
-            if Rc::ptr_eq(&hit.source, &source) {
+        if let Some((w, hit)) = self.schemas.borrow().get(&id) {
+            if w.strong_count() > 0 && Rc::ptr_eq(&hit.source, &source) {
                 return hit.clone();
             }
         }
@@ -156,9 +156,11 @@ impl Programs {
             names,
             entry_order: RefCell::new(Weak::new()),
         });
-        self.schemas
-            .borrow_mut()
-            .insert(id, (rt.clone(), schema.clone()));
+        let mut schemas = self.schemas.borrow_mut();
+        if schemas.len() >= 256 {
+            schemas.retain(|_, (w, _)| w.strong_count() > 0);
+        }
+        schemas.insert(id, (Rc::downgrade(rt), schema.clone()));
         self.compiled_schemas.set(self.compiled_schemas.get() + 1);
         schema
     }

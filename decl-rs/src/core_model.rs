@@ -4119,6 +4119,13 @@ fn engine_value_to_core_value(
     }
 }
 
+struct ResetUniverseGuard<'a>(&'a CompiledModel);
+impl Drop for ResetUniverseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reset_linked_universe();
+    }
+}
+
 impl CompiledModel {
     /// Return static diagnostics produced during linking and semantic checking.
     pub fn check(&self) -> Vec<CoreDiagnostic> {
@@ -4209,6 +4216,9 @@ impl CompiledModel {
         for mod_rc in &self.linked_modules {
             mod_rc.env.muted.set(0);
             *mod_rc.env.const_diag_sink.borrow_mut() = None;
+            *mod_rc.env.const_eval.borrow_mut() = None;
+            *mod_rc.env.expr_eval.borrow_mut() = None;
+            *mod_rc.env.tagger.borrow_mut() = None;
             for c in mod_rc.env.consts.borrow().values() {
                 c.state.set(false);
                 *c.value.borrow_mut() = Value::Undef;
@@ -4306,7 +4316,8 @@ impl CompiledModel {
 
     /// Validate bound inputs (or fallbacks) and return compile warnings + runtime diagnostics.
     pub fn validate(&self, inputs: &IndexMap<String, CoreInput>) -> ValidateResult {
-        let (_, _, diagnostics) = self.run_with_inputs(inputs, false, false);
+        let (_, _eng_opt, diagnostics) = self.run_with_inputs(inputs, false, false);
+        let _reset = ResetUniverseGuard(self);
         let has_err = diagnostics.iter().any(|d| d.severity == IrSeverity::Error);
         ValidateResult {
             ok: !has_err,
@@ -4327,6 +4338,7 @@ impl CompiledModel {
 
     fn evaluate_with_mode(&self, options: &EvaluateOptions, include_json: bool) -> EvaluateResult {
         let (entry_opt, eng_opt, diagnostics) = self.run_with_inputs(&options.inputs, false, false);
+        let _reset = ResetUniverseGuard(self);
         let has_err = diagnostics.iter().any(|d| d.severity == IrSeverity::Error);
         let (Some(entry), Some(eng)) = (entry_opt, eng_opt) else {
             return EvaluateResult {
@@ -4450,6 +4462,7 @@ impl CompiledModel {
         options: &TraceOptions,
     ) -> RuntimeDependencyTrace {
         let (entry_opt, eng_opt, diagnostics) = self.run_with_inputs(inputs, true, true);
+        let _reset = ResetUniverseGuard(self);
         let entry = entry_opt.as_ref().unwrap_or(&self.linked_entry);
         let mut trace = build_runtime_dependency_trace(
             entry,

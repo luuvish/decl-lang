@@ -158,5 +158,58 @@ check(
   coreLib.stderr + coreLib.stdout,
 );
 
+// 7. zero-WASM Stage 3 transitions & pure adapters (`decl-lang/core` without calling initParser)
+writeFileSync(
+  join(dir, 'core-transition.mjs'),
+  `
+import { Assert, Expr, Transition, Type, stateHash, toGuard, toReducer } from 'decl-lang/core';
+const Item = Type.Object({ id: Type.String(), count: Type.Integer({ minimum: 0 }) }, { name: 'Item' });
+const Counter = Type.Object({ items: Type.Array(Item) }, { name: 'Counter' });
+const Bump = Type.Object({ type: Type.Literal('bump'), id: Type.String(), delta: Type.Integer() }, { name: 'Bump' });
+const contract = Transition.define({
+  name: 'SmokeCounter',
+  state: Counter,
+  event: Bump,
+  types: { Item, Counter, Bump },
+  identities: [Transition.identity(Item, ['id'])],
+  entityInvariants: [Transition.monotonic(Item, 'count', 'non_decreasing')],
+  transitions: {
+    bump: Transition.fn({
+      tagField: 'type',
+      tagValue: 'bump',
+      event: Bump,
+      preconditions: ({ event }) => [Assert('pos_delta', event.delta.ge(1))],
+      compute: ({ before, event }) =>
+        Expr.with(before, {
+          items: Expr.comp([{ iter: before.items, as: 'c' }], (c) =>
+            Expr.if(c.prop('id').eq(event.id), Expr.with(c, { count: c.prop('count').add(event.delta) }), c),
+          ),
+        }),
+    }),
+  },
+});
+const s0 = { items: [{ id: 'a', count: 1 }] };
+const guard = toGuard(contract);
+const reduce = toReducer(contract);
+const s1 = reduce(s0, { type: 'bump', id: 'a', delta: 2 });
+console.log(JSON.stringify({
+  guardOk: guard(s0, { type: 'bump', id: 'a', delta: 2 }),
+  guardBad: guard(s0, { type: 'bump', id: 'a', delta: 0 }),
+  count: s1.items[0].count,
+  hashDiffers: /^[0-9a-f]{64}$/.test(stateHash(s0, contract)) && stateHash(s0, contract) !== stateHash(s1, contract),
+}));
+`,
+);
+const stage3Lib = spawnSync('node', [join(dir, 'core-transition.mjs')], {
+  encoding: 'utf8',
+  cwd: dir,
+});
+check(
+  'decl-lang/core Stage 3 transitions & adapters run without initParser',
+  stage3Lib.status === 0 &&
+    stage3Lib.stdout.trim() === '{"guardOk":true,"guardBad":false,"count":3,"hashDiffers":true}',
+  stage3Lib.stderr + stage3Lib.stdout,
+);
+
 console.log(`\nTOTAL ${pass} ok, ${fail} failed`);
 process.exitCode = fail > 0 ? 1 : 0;

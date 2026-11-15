@@ -527,7 +527,7 @@ concerns"), `transition` exposes thin, pure wrapper helpers requiring **zero run
     (`check(before, event, candidateAfter)`) rejecting invariant/frame violations before state commits.
 - **Python**:
   - `compiled.to_reducer()`, `compiled.to_guard(transition_name=None)`, and
-    `compiled.wrap_handler(fn)` gating pure Python / FastAPI / LangGraph state transitions cleanly.
+    `compiled.wrap_updater(fn)` gating pure Python / FastAPI / LangGraph state transitions cleanly.
 - **Rust**:
   - Typed (`FromCoreValue` / `IntoCoreValue`) and `#[cfg(feature = "serde")]` state-machine guard
     (`check_guard`) and pure transition step helpers.
@@ -586,28 +586,30 @@ Following [tests/README.md](../../tests/README.md), Stage 3 adds a dedicated cor
 
 Executed in three gated steps matching Stages 1 and 2:
 
-1. **Step 3A — Transition IR, engine, and host adapters in TypeScript (`decl-ts`) + `tests/transition/` corpus**
-   - Implement `decl-ts/src/transition.ts` (`decl-transition/v1`, `Transition`, `CompiledTransition`,
+1. **Step 3A — Transition IR, engine, and host adapters in TypeScript (`decl-ts`) + `tests/transition/` corpus** *(Completed)*
+   - Implemented `decl-ts/src/transition.ts` (`decl-transition/v1`, `Transition`, `CompiledTransition`,
      `validateState`, `diff`, `checkInvariants`, `check`, `apply`, `checkTrace`, `simulateTrace`,
-     `checkConcurrentMerge`, `toReducer`, `toGuard`, `wrapUpdater`), re-exported from
+     `checkConcurrentMerge`, `toReducer`, `toSafeReducer`, `toGuard`, `wrapUpdater`), re-exported from
      [core.ts](../../decl-ts/src/core.ts) and [index.ts](../../decl-ts/src/index.ts).
-   - Author `tests/transition/` corpus + `decl-ts/tests/transition_test.ts` (including incremental vs
+   - Authored `tests/transition/` corpus + `decl-ts/tests/transition_test.ts` (including incremental vs
      full differential equivalence and TypeScript `Static` inference tests).
-   - Gate: `make format && make lint && npm test`.
-2. **Step 3B — Faithful Rust (`decl-rs`) & Python (`decl-py`) ports + `differential.py` parity gate**
-   - Implement `decl-rs/src/transition.rs` + `decl-rs/tests/transition_test.rs` +
+   - Verified: `make format && make lint && npm test`.
+2. **Step 3B — Faithful Rust (`decl-rs`) & Python (`decl-py`) ports + `differential.py` parity gate** *(Completed — commit `59e3956`)*
+   - Implemented `decl-rs/src/transition.rs` + `decl-rs/tests/transition_test.rs` +
      `decl-rs/examples/transition_corpus.rs` (including optional `--features serde` typed adapters).
-   - Implement `decl-py/src/decl/transition.py` + `decl-py/tests/transition_test.py` +
+   - Implemented `decl-py/src/decl/transition.py` + `decl-py/tests/transition_test.py` +
      `decl-py/scripts/transition_corpus.py` (including `@dataclass` / `TypedDict` state & event
      integration via `schema_from_type`).
-   - Add `== transition:` to [tests/parity/differential.py](../../tests/parity/differential.py) and
-     verify `make format && make lint && make site && make verify` with 0 differences across all
+   - Added `== transition:` to [tests/parity/differential.py](../../tests/parity/differential.py) and
+     verified `make format && make lint && make site && make verify` with 0 differences across all
      three implementations.
-3. **Step 3C — Workflow integration examples, transition incremental benchmark, & Stage 3 readiness check**
-   - Add synthetic transition & incremental stuttering-skip workload (`tests/benchmarks/transition.json`)
-     and cross-language drivers (`transition-bench.ts`, `tbench.rs`, `transition_bench.py`) recording
-     domain-neutral evidence in [PERFORMANCE.md](../PERFORMANCE.md).
-   - Verify exit criteria below and prepare the Stage 3 baseline for Work Package I (AI/MCP
+3. **Step 3C — Workflow integration examples, transition incremental benchmark, & Stage 3 readiness check** *(Completed)*
+   - Added synthetic transition & incremental stuttering-skip workload (`tests/benchmarks/transition.json`)
+     and cross-language drivers (`transition-bench.ts`, `tbench.rs`, `transition_bench.py`), eliminated
+     quadratic cycle-collection / projection overhead in `decl-rs`, extended packaging smoke tests
+     (`smoke-dist.mjs`, `smoke.py`), and recorded domain-neutral evidence in
+     [PERFORMANCE.md](../PERFORMANCE.md#51-stage-3-state-transitions-and-incremental-stuttering-skip-benchmarks-2026-11-15).
+   - Verified exit criteria below and established the Stage 3 baseline for Work Package I (AI/MCP
      `transition.check` & `model.impact` tool contracts).
 
 ### 6.3 Stage 3 exit criteria verification matrix
@@ -617,4 +619,13 @@ Executed in three gated steps matching Stages 1 and 2:
 | 1. Transition contracts have a language-neutral IR and equivalent validation in all three implementations | `decl-transition/v1` envelope (`transition_ir_version: "1.0"`) layered cleanly over `decl-ir/v1` `CompiledModel`, compiled and validated identically by `transition.{ts,rs,py}` and gated by `tests/transition/` in `differential.py`. |
 | 2. Allowed and forbidden transitions, pre/postconditions, and relationship invariants produce expected results and diagnostics | Explicit `relation` vs `function` separation, 6-phase pipeline with fail-closed Phase 1/2/3/5 short-circuiting, declarative `frame` policies, `$referrers`-aware cross-state invariants, and canonical `TransitionIssue` diagnostics carrying dual (`before_path`, `after_path`, `event_path`) coordinates. |
 | 3. Cross-state entity identity and change-tracking rules are documented and tested | §2 defines universe- and parent-scoped `IrEntityIdentity` keys, `E6001` duplicate-key diagnostics, orthogonal `moved` vs `modified` alignment, and identity-aware `ref<T>` comparison verified by `entity_identity_and_move`. |
-| 4. Pure transition core runs without external effects, with working examples of host-library adapters | Zero new dependencies, explicit `Event`-carried external context, and working `toReducer` / `toGuard` / `wrapUpdater` (TS), `to_reducer` / `to_guard` / `wrap_handler` (Python), and typed/`serde` (Rust) adapters covered in Step 3A–3C. |
+| 4. Pure transition core runs without external effects, with working examples of host-library adapters | Zero new dependencies, explicit `Event`-carried external context, and working `toReducer` / `toSafeReducer` / `toGuard` / `wrapUpdater` (TS), `to_reducer` / `to_safe_reducer` / `to_guard` / `wrap_updater` (Python), and typed/`serde` (Rust) adapters covered in Step 3A–3C. |
+
+### 6.4 Stage 3 readiness baseline for Work Package I (AI/MCP tool contracts)
+
+Stage 3 closes Work Package H with all semantic and operational prerequisites in place for Work Package I:
+
+- **Parser-free transition contract validation**: `compileTransition` / `compile_transition` runs in pure data runtimes (`decl-lang/core`, `decl.transition`, `decl_lang::transition`) without tree-sitter or external dependencies, validated by packaging smoke checks (`smoke-dist.mjs`, `smoke.py`) and zero-parser isolation tests.
+- **Pre/post tool-execution gating**: Host adapters (`toGuard` / `to_guard`, `wrapUpdater` / `wrap_updater`, `toReducer` / `to_reducer`, `toSafeReducer` / `to_safe_reducer`) enforce preconditions before dispatch and verify frame policies, invariants, and postconditions against canonical before/after snapshots.
+- **Deterministic state identity and structural diffing**: Canonical SHA-256 `beforeHash`/`afterHash` digests, stuttering detection, identity-tracked `StateDiff` records, and 3-way `checkConcurrentMerge` (`disjoint_entity_merge`) provide structured machine-readable evidence for `transition.check` and impact-analysis contracts.
+- **3-language byte-identical parity**: `tests/transition/` and `tests/parity/differential.py` verify identical pass/fail verdicts, canonical hashes, diffs, and sorted `TransitionIssue` diagnostics across TypeScript, Rust, and Python (`N = 50–200` stuttering skip up to `3.38x` in Rust, `7.07x` in TypeScript, `4.66x` in Python; `make verify` with `0 different`).

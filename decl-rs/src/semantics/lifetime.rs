@@ -144,6 +144,9 @@ impl Node {
                 for t in e.type_memo.try_borrow().ok()?.values() {
                     out(Self::Type(t.clone()));
                 }
+                for t in e.root_type_memo.try_borrow().ok()?.values() {
+                    out(Self::Type(t.clone()));
+                }
                 for t in e.cyclic.try_borrow().ok()?.values() {
                     out(Self::Type(t.clone()));
                 }
@@ -309,6 +312,7 @@ impl Node {
         match self {
             Self::Env(e) => {
                 e.type_memo.borrow_mut().clear();
+                e.root_type_memo.borrow_mut().clear();
                 e.cyclic.borrow_mut().clear();
                 e.consts.borrow_mut().clear();
                 e.imports.borrow_mut().clear();

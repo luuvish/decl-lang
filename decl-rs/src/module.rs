@@ -610,7 +610,7 @@ pub fn run_universe_with_options(
                 let decl = m.env.inputs.borrow().get(&b.input).cloned();
                 let Some((ty_ast, _)) = decl else { continue };
                 let sc = Scope::new(&b.input, Some(m.env.clone()));
-                match m.env.resolve(&ty_ast, None) {
+                match m.env.resolve_root_type(&format!("in:{}", b.input), &ty_ast) {
                     Ok(rt) => eng.bind_root(&b.input, RootSrc::Doc(b.raw.clone()), &rt, &sc),
                     Err(e) => entry.env.report(Diag::error(e, b.input.clone(), None)),
                 }
@@ -619,7 +619,7 @@ pub fn run_universe_with_options(
                 let outs = m.env.outputs.borrow().clone();
                 for (name, ty_ast, expr) in outs {
                     let sc = Scope::new(&name, Some(m.env.clone()));
-                    match m.env.resolve(&ty_ast, None) {
+                    match m.env.resolve_root_type(&format!("out:{name}"), &ty_ast) {
                         Ok(rt) => eng.bind_root(&name, RootSrc::Expr(&expr), &rt, &sc),
                         Err(e) => entry.env.report(Diag::error(e, name.clone(), None)),
                     }
