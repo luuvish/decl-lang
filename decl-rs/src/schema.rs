@@ -139,7 +139,7 @@ impl QuantityValue {
     }
 }
 
-fn segs_to_path_segs(segs: &[PathSeg]) -> String {
+pub(crate) fn segs_to_path_segs(segs: &[PathSeg]) -> String {
     let mut out = String::from("$");
     for seg in segs {
         match seg {
@@ -3683,7 +3683,7 @@ pub struct SchemaIrBundle {
     pub anon_root_name: Option<String>,
 }
 
-fn find_schema_named(
+pub(crate) fn find_schema_named(
     s: &SchemaType,
     named_schemas: &mut HashMap<usize, String>,
     diags: &mut IndexMap<String, DiagnosticDef>,
@@ -3944,7 +3944,7 @@ fn find_schema_named(
     }
 }
 
-fn resolve_ir_refs(
+pub(crate) fn resolve_ir_refs(
     sc: &SchemaType,
     named_schemas: &HashMap<usize, String>,
     is_root_decl: bool,
@@ -4505,7 +4505,7 @@ fn num_to_f64(n: &Num) -> f64 {
     }
 }
 
-fn bigint_to_exact_f64(b: &BigInt) -> Option<f64> {
+pub(crate) fn bigint_to_exact_f64(b: &BigInt) -> Option<f64> {
     let f = b.to_string().parse::<f64>().ok()?;
     if !f.is_finite() {
         return None;
@@ -9274,7 +9274,7 @@ fn pick_array_elem_schema<'a>(
     None
 }
 
-fn core_value_coerce_for_schema(
+pub(crate) fn core_value_coerce_for_schema(
     val: CoreValue,
     schema: Option<&SchemaType>,
     schemas_by_name: &IndexMap<String, SchemaType>,

@@ -1,0 +1,602 @@
+[
+  {
+    "name": "ir_roundtrip_topology",
+    "op": "ir_roundtrip",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "samples": [
+      {
+        "label": "key_order_invariant",
+        "a_json": "{\"services\":[{\"id\":\"gw\",\"host\":\"gw.internal\",\"port\":8080,\"replicas\":2,\"revision\":1}],\"links\":[]}",
+        "b_json": "{\"links\":[],\"services\":[{\"revision\":1,\"replicas\":2,\"port\":8080,\"host\":\"gw.internal\",\"id\":\"gw\"}]}",
+        "expect_equal": true
+      },
+      {
+        "label": "negative_zero_canonical_equal",
+        "a_json": "{\"services\":[{\"id\":\"gw\",\"host\":\"gw.internal\",\"port\":8080,\"load_factor\":0.0}],\"links\":[]}",
+        "b_json": "{\"services\":[{\"id\":\"gw\",\"host\":\"gw.internal\",\"port\":8080,\"load_factor\":-0.0}],\"links\":[]}",
+        "expect_equal": true
+      },
+      {
+        "label": "lossless_64bit_int_distinct",
+        "a_json": "{\"services\":[{\"id\":\"gw\",\"host\":\"gw.internal\",\"port\":8080,\"quota_bytes\":9007199254740993}],\"links\":[]}",
+        "b_json": "{\"services\":[{\"id\":\"gw\",\"host\":\"gw.internal\",\"port\":8080,\"quota_bytes\":9007199254740994}],\"links\":[]}",
+        "expect_equal": false
+      }
+    ]
+  },
+  {
+    "name": "ir_fail_closed_validation",
+    "op": "ir_fail_closed",
+    "variants": [
+      {
+        "label": "malformed_json",
+        "raw": "{\"transition_ir_version\":\"1.0\""
+      },
+      {
+        "label": "unknown_version",
+        "raw": "{\"transition_ir_version\":\"2.0\",\"name\":\"Bad\",\"state_model\":{\"ir_version\":\"1.0\",\"entry\":\"m\",\"modules\":[{\"id\":\"m\",\"declarations\":[]}],\"extensions\":[]},\"state_type\":\"S\",\"identities\":[],\"entity_invariants\":[],\"state_invariants\":[],\"transitions\":[],\"diagnostics\":[],\"extensions\":[]}"
+      },
+      {
+        "label": "unknown_extension",
+        "raw": "{\"transition_ir_version\":\"1.0\",\"name\":\"Ext\",\"state_model\":{\"ir_version\":\"1.0\",\"entry\":\"m\",\"modules\":[{\"id\":\"m\",\"declarations\":[]}],\"extensions\":[]},\"state_type\":\"S\",\"identities\":[],\"entity_invariants\":[],\"state_invariants\":[],\"transitions\":[],\"diagnostics\":[],\"extensions\":[\"x-custom\"]}"
+      },
+      {
+        "label": "function_missing_compute",
+        "raw": "{\"transition_ir_version\":\"1.0\",\"name\":\"NoComp\",\"state_model\":{\"ir_version\":\"1.0\",\"entry\":\"m\",\"modules\":[{\"id\":\"m\",\"declarations\":[{\"d\":\"type\",\"name\":\"S\",\"type\":{\"k\":\"record\",\"open\":false,\"members\":[]}},{\"d\":\"input\",\"name\":\"state\",\"type\":{\"k\":\"named\",\"name\":\"S\",\"args\":[]}}]}],\"extensions\":[]},\"state_type\":\"S\",\"identities\":[],\"entity_invariants\":[],\"state_invariants\":[],\"transitions\":[{\"name\":\"step\",\"kind\":\"function\",\"preconditions\":[],\"postconditions\":[]}],\"diagnostics\":[],\"extensions\":[]}"
+      },
+      {
+        "label": "relation_with_compute",
+        "raw": "{\"transition_ir_version\":\"1.0\",\"name\":\"RelComp\",\"state_model\":{\"ir_version\":\"1.0\",\"entry\":\"m\",\"modules\":[{\"id\":\"m\",\"declarations\":[{\"d\":\"type\",\"name\":\"S\",\"type\":{\"k\":\"record\",\"open\":false,\"members\":[]}},{\"d\":\"input\",\"name\":\"state\",\"type\":{\"k\":\"named\",\"name\":\"S\",\"args\":[]}}]}],\"extensions\":[]},\"state_type\":\"S\",\"identities\":[],\"entity_invariants\":[],\"state_invariants\":[],\"transitions\":[{\"name\":\"step\",\"kind\":\"relation\",\"preconditions\":[],\"compute\":{\"e\":\"name\",\"name\":\"before\"},\"postconditions\":[]}],\"diagnostics\":[],\"extensions\":[]}"
+      },
+      {
+        "label": "invalid_float_identity_key",
+        "raw": "{\"transition_ir_version\":\"1.0\",\"name\":\"BadKey\",\"state_model\":{\"ir_version\":\"1.0\",\"entry\":\"m\",\"modules\":[{\"id\":\"m\",\"declarations\":[{\"d\":\"type\",\"name\":\"Item\",\"type\":{\"k\":\"record\",\"open\":false,\"members\":[{\"m\":\"required\",\"name\":\"score\",\"type\":{\"k\":\"prim\",\"name\":\"float\"}}]}},{\"d\":\"type\",\"name\":\"S\",\"type\":{\"k\":\"record\",\"open\":false,\"members\":[{\"m\":\"required\",\"name\":\"items\",\"type\":{\"k\":\"array\",\"elem\":{\"k\":\"named\",\"name\":\"Item\",\"args\":[]}}}]}},{\"d\":\"input\",\"name\":\"state\",\"type\":{\"k\":\"named\",\"name\":\"S\",\"args\":[]}}]}],\"extensions\":[]},\"state_type\":\"S\",\"identities\":[{\"type\":\"Item\",\"key\":[\"score\"],\"scope\":\"universe\"}],\"entity_invariants\":[],\"state_invariants\":[],\"transitions\":[],\"diagnostics\":[],\"extensions\":[]}"
+      },
+      {
+        "label": "overlapping_dispatch_tags",
+        "raw": "{\"transition_ir_version\":\"1.0\",\"name\":\"Overlap\",\"state_model\":{\"ir_version\":\"1.0\",\"entry\":\"m\",\"modules\":[{\"id\":\"m\",\"declarations\":[{\"d\":\"type\",\"name\":\"S\",\"type\":{\"k\":\"record\",\"open\":false,\"members\":[{\"m\":\"required\",\"name\":\"n\",\"type\":{\"k\":\"prim\",\"name\":\"int\"}}]}},{\"d\":\"input\",\"name\":\"state\",\"type\":{\"k\":\"named\",\"name\":\"S\",\"args\":[]}}]}],\"extensions\":[]},\"state_type\":\"S\",\"identities\":[],\"entity_invariants\":[],\"state_invariants\":[],\"transitions\":[{\"name\":\"t1\",\"kind\":\"function\",\"tag_field\":\"type\",\"tag_value\":{\"k\":\"string\",\"v\":\"ping\"},\"preconditions\":[],\"compute\":{\"e\":\"name\",\"name\":\"before\"},\"postconditions\":[]},{\"name\":\"t2\",\"kind\":\"function\",\"tag_field\":\"type\",\"tag_value\":{\"k\":\"string\",\"v\":\"ping\"},\"preconditions\":[],\"compute\":{\"e\":\"name\",\"name\":\"before\"},\"postconditions\":[]}],\"diagnostics\":[],\"extensions\":[]}"
+      }
+    ]
+  },
+  {
+    "name": "diff_stuttering_reflexive",
+    "op": "diff",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": [
+        { "id": "lnk-1", "source": "$.services[0]", "target": "$.services[1]" }
+      ]
+    },
+    "after": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": [
+        { "id": "lnk-1", "source": "$.services[0]", "target": "$.services[1]" }
+      ]
+    }
+  },
+  {
+    "name": "diff_reorder_services_false_diff_eliminated",
+    "op": "diff",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": [
+        { "id": "lnk-1", "source": "$.services[0]", "target": "$.services[1]" }
+      ]
+    },
+    "after": {
+      "services": [
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 },
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+      ],
+      "links": [
+        { "id": "lnk-1", "source": "$.services[1]", "target": "$.services[0]" }
+      ]
+    }
+  },
+  {
+    "name": "silent_retargeting_caught_by_immutable",
+    "op": "check_invariants",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": [
+        { "id": "lnk-1", "source": "$.services[0]", "target": "$.services[1]" }
+      ]
+    },
+    "after": {
+      "services": [
+        { "id": "metrics", "host": "metrics.internal", "port": 9100, "replicas": 1, "revision": 1 },
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": [
+        { "id": "lnk-1", "source": "$.services[0]", "target": "$.services[1]" }
+      ]
+    }
+  },
+  {
+    "name": "parent_scoped_identity_valid",
+    "op": "validate_state",
+    "envelope_file": "tests/transition/router_ports.transition.json",
+    "state": {
+      "routers": [
+        { "id": "r1", "ports": [{ "name": "eth0", "speed_gbps": 10 }, { "name": "eth1", "speed_gbps": 25 }] },
+        { "id": "r2", "ports": [{ "name": "eth0", "speed_gbps": 100 }] }
+      ]
+    }
+  },
+  {
+    "name": "parent_scoped_identity_duplicate_error",
+    "op": "validate_state",
+    "envelope_file": "tests/transition/router_ports.transition.json",
+    "state": {
+      "routers": [
+        { "id": "r1", "ports": [{ "name": "eth0", "speed_gbps": 10 }, { "name": "eth0", "speed_gbps": 25 }] },
+        { "id": "r2", "ports": [{ "name": "eth0", "speed_gbps": 100 }] }
+      ]
+    }
+  },
+  {
+    "name": "apply_scale_service_lossless_and_derived",
+    "op": "apply",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before_json": "{\"services\":[{\"id\":\"gw\",\"host\":\"gw.internal\",\"port\":8080,\"replicas\":2,\"revision\":1,\"quota_bytes\":1024,\"load_factor\":1.0},{\"id\":\"auth\",\"host\":\"auth.internal\",\"port\":9000,\"replicas\":2,\"revision\":1,\"quota_bytes\":9007199254740993,\"load_factor\":6.0}],\"links\":[{\"id\":\"lnk-1\",\"source\":\"$.services[0]\",\"target\":\"$.services[1]\"}]}",
+    "event": {
+      "type": "scale_service",
+      "service_id": "auth",
+      "replicas": 4
+    }
+  },
+  {
+    "name": "apply_precondition_short_circuit",
+    "op": "apply",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "event": {
+      "type": "scale_service",
+      "service_id": "gw",
+      "replicas": 0
+    }
+  },
+  {
+    "name": "apply_warning_propagates_non_fatal",
+    "op": "apply",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "event": {
+      "type": "scale_service",
+      "service_id": "gw",
+      "replicas": 24
+    }
+  },
+  {
+    "name": "relation_rebalance_valid",
+    "op": "check",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 4, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 },
+        { "id": "bw", "host": "bw.internal", "port": 9001, "replicas": 3, "revision": 1 }
+      ],
+      "links": []
+    },
+    "event": {
+      "type": "rebalance_replicas",
+      "targets": ["gw", "auth"]
+    },
+    "after": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 2 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 4, "revision": 2 },
+        { "id": "bw", "host": "bw.internal", "port": 9001, "replicas": 3, "revision": 1 }
+      ],
+      "links": []
+    }
+  },
+  {
+    "name": "relation_frame_unmentioned_entity_violation",
+    "op": "check",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 4, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 },
+        { "id": "bw", "host": "bw.internal", "port": 9001, "replicas": 3, "revision": 1 }
+      ],
+      "links": []
+    },
+    "event": {
+      "type": "rebalance_replicas",
+      "targets": ["gw", "auth"]
+    },
+    "after": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 3, "revision": 2 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 },
+        { "id": "bw", "host": "bw.internal", "port": 9001, "replicas": 4, "revision": 1 }
+      ],
+      "links": []
+    }
+  },
+  {
+    "name": "relation_frame_forbid_add_violation",
+    "op": "check",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 4, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "event": {
+      "type": "rebalance_replicas",
+      "targets": ["gw", "auth"]
+    },
+    "after": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 3, "revision": 2 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 },
+        { "id": "extra", "host": "extra.internal", "port": 9002, "replicas": 1, "revision": 1 }
+      ],
+      "links": []
+    }
+  },
+  {
+    "name": "relation_postcondition_sum_violation",
+    "op": "check",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 4, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "event": {
+      "type": "rebalance_replicas",
+      "targets": ["gw", "auth"]
+    },
+    "after": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 5, "revision": 2 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 4, "revision": 2 }
+      ],
+      "links": []
+    }
+  },
+  {
+    "name": "function_deterministic_match_divergence",
+    "op": "check",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "before": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "event": {
+      "type": "scale_service",
+      "service_id": "gw",
+      "replicas": 4
+    },
+    "after": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 4, "revision": 5 }
+      ],
+      "links": []
+    },
+    "options": {
+      "enforceDeterministicMatch": true
+    }
+  },
+  {
+    "name": "invariants_strict_valid_all_incremented",
+    "op": "check_invariants",
+    "envelope_file": "tests/transition/invariants_strict.transition.json",
+    "before": {
+      "nodes": [
+        { "id": "n1", "seq": 1, "gen": 1, "active": true },
+        { "id": "n2", "seq": 1, "gen": 1, "active": false }
+      ],
+      "edges": [
+        { "id": "e1", "source": "$.nodes[1]", "target": "$.nodes[0]" }
+      ]
+    },
+    "after": {
+      "nodes": [
+        { "id": "n1", "seq": 1, "gen": 2, "active": true },
+        { "id": "n2", "seq": 1, "gen": 2, "active": false }
+      ],
+      "edges": [
+        { "id": "e1", "source": "$.nodes[1]", "target": "$.nodes[0]" }
+      ]
+    }
+  },
+  {
+    "name": "invariants_stuttering_law_strictly_increasing_fails",
+    "op": "check_invariants",
+    "envelope_file": "tests/transition/invariants_strict.transition.json",
+    "before": {
+      "nodes": [
+        { "id": "n1", "seq": 1, "gen": 1, "active": true },
+        { "id": "n2", "seq": 1, "gen": 1, "active": false }
+      ],
+      "edges": []
+    },
+    "after": {
+      "nodes": [
+        { "id": "n1", "seq": 1, "gen": 1, "active": true },
+        { "id": "n2", "seq": 1, "gen": 1, "active": false }
+      ],
+      "edges": []
+    }
+  },
+  {
+    "name": "invariants_on_added_and_on_removed",
+    "op": "check_invariants",
+    "envelope_file": "tests/transition/invariants_strict.transition.json",
+    "before": {
+      "nodes": [
+        { "id": "n1", "seq": 1, "gen": 1, "active": false },
+        { "id": "n2", "seq": 1, "gen": 1, "active": true }
+      ],
+      "edges": []
+    },
+    "after": {
+      "nodes": [
+        { "id": "n1", "seq": 1, "gen": 2, "active": false },
+        { "id": "n3", "seq": 1, "gen": 0, "active": false }
+      ],
+      "edges": []
+    }
+  },
+  {
+    "name": "invariants_referrers_external_edge_retarget",
+    "op": "check_invariants",
+    "envelope_file": "tests/transition/invariants_strict.transition.json",
+    "before": {
+      "nodes": [
+        { "id": "n1", "seq": 1, "gen": 1, "active": true },
+        { "id": "n2", "seq": 1, "gen": 1, "active": false }
+      ],
+      "edges": [
+        { "id": "e1", "source": "$.nodes[1]", "target": "$.nodes[0]" }
+      ]
+    },
+    "after": {
+      "nodes": [
+        { "id": "n1", "seq": 1, "gen": 2, "active": true },
+        { "id": "n2", "seq": 1, "gen": 2, "active": false }
+      ],
+      "edges": [
+        { "id": "e1", "source": "$.nodes[0]", "target": "$.nodes[1]" }
+      ]
+    }
+  },
+  {
+    "name": "trace_simulate_three_steps",
+    "op": "simulate_trace",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "initial": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "steps": [
+      {
+        "type": "add_service",
+        "service": { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 1, "revision": 1 }
+      },
+      {
+        "type": "add_link",
+        "link": { "id": "lnk-1", "source": "$.services[0]", "target": "$.services[1]" }
+      },
+      {
+        "type": "scale_service",
+        "service_id": "auth",
+        "replicas": 4
+      }
+    ]
+  },
+  {
+    "name": "trace_check_three_steps",
+    "op": "check_trace",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "states": [
+      {
+        "services": [
+          { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+        ],
+        "links": []
+      },
+      {
+        "services": [
+          { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+          { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 1, "revision": 1 }
+        ],
+        "links": []
+      },
+      {
+        "services": [
+          { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+          { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 1, "revision": 1 }
+        ],
+        "links": [
+          { "id": "lnk-1", "source": "$.services[0]", "target": "$.services[1]" }
+        ]
+      },
+      {
+        "services": [
+          { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+          { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 4, "revision": 2 }
+        ],
+        "links": [
+          { "id": "lnk-1", "source": "$.services[0]", "target": "$.services[1]" }
+        ]
+      }
+    ],
+    "steps": [
+      {
+        "type": "add_service",
+        "service": { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 1, "revision": 1 }
+      },
+      {
+        "type": "add_link",
+        "link": { "id": "lnk-1", "source": "$.services[0]", "target": "$.services[1]" }
+      },
+      {
+        "type": "scale_service",
+        "service_id": "auth",
+        "replicas": 4
+      }
+    ]
+  },
+  {
+    "name": "trace_max_steps_guard",
+    "op": "simulate_trace",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "initial": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "steps": [
+      { "type": "scale_service", "service_id": "gw", "replicas": 3 },
+      { "type": "scale_service", "service_id": "gw", "replicas": 4 }
+    ],
+    "options": {
+      "maxSteps": 1
+    }
+  },
+  {
+    "name": "merge_disjoint_entities_clean",
+    "op": "check_concurrent_merge",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "base": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "left": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 4, "revision": 2 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "right": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 5, "revision": 2 }
+      ],
+      "links": []
+    }
+  },
+  {
+    "name": "merge_same_field_write_conflict",
+    "op": "check_concurrent_merge",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "base": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "left": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 4, "revision": 2 }
+      ],
+      "links": []
+    },
+    "right": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 8, "revision": 2 }
+      ],
+      "links": []
+    }
+  },
+  {
+    "name": "merge_remove_target_vs_add_link_dangling_ref",
+    "op": "check_concurrent_merge",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "base": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "left": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "right": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 },
+        { "id": "auth", "host": "auth.internal", "port": 9000, "replicas": 2, "revision": 1 }
+      ],
+      "links": [
+        { "id": "lnk-new", "source": "$.services[0]", "target": "$.services[1]" }
+      ]
+    }
+  },
+  {
+    "name": "merge_optimistic_serialize_stale_hash",
+    "op": "check_concurrent_merge",
+    "envelope_file": "tests/transition/topology.transition.json",
+    "base": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "left": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 4, "revision": 2 }
+      ],
+      "links": []
+    },
+    "right": {
+      "services": [
+        { "id": "gw", "host": "gw.internal", "port": 8080, "replicas": 2, "revision": 1 }
+      ],
+      "links": []
+    },
+    "options": {
+      "policy": "optimistic_serialize",
+      "expectedStateHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  }
+]

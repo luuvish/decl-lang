@@ -2045,19 +2045,19 @@ pub fn strip_ir_origins(envelope: &IrEnvelope) -> IrEnvelope {
 
 // ---------------- validation & wire deserialization ----------------
 
-struct IrDecoder {
-    file: String,
-    diags: Vec<CoreDiagnostic>,
+pub(crate) struct IrDecoder {
+    pub(crate) file: String,
+    pub(crate) diags: Vec<CoreDiagnostic>,
 }
 
-fn field_map(v: &Value) -> Option<&Vec<(String, Value)>> {
+pub(crate) fn field_map(v: &Value) -> Option<&Vec<(String, Value)>> {
     match v {
         Value::JObj(entries) => Some(entries),
         _ => None,
     }
 }
 
-fn get_field<'a>(entries: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
+pub(crate) fn get_field<'a>(entries: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
     entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
@@ -2069,7 +2069,7 @@ pub(crate) fn fail_msg(f: Fail) -> String {
     }
 }
 
-fn as_non_empty_str(v: &Value) -> Option<&str> {
+pub(crate) fn as_non_empty_str(v: &Value) -> Option<&str> {
     match v {
         Value::Str(s) if !s.is_empty() => Some(&**s),
         _ => None,
@@ -2098,14 +2098,14 @@ fn as_i32(v: &Value) -> Option<i32> {
 }
 
 impl IrDecoder {
-    fn new(file: &str) -> Self {
+    pub(crate) fn new(file: &str) -> Self {
         Self {
             file: file.to_string(),
             diags: Vec::new(),
         }
     }
 
-    fn err(&mut self, code: &str, msg: impl Into<String>, path: impl Into<String>) {
+    pub(crate) fn err(&mut self, code: &str, msg: impl Into<String>, path: impl Into<String>) {
         self.diags.push(make_core_diagnostic(
             &self.file,
             IrSeverity::Error,
@@ -2160,7 +2160,7 @@ impl IrDecoder {
         Some(out)
     }
 
-    fn read_scalar(&mut self, v: &Value, path: &str) -> Option<IrScalar> {
+    pub(crate) fn read_scalar(&mut self, v: &Value, path: &str) -> Option<IrScalar> {
         let Some(m) = field_map(v) else {
             self.err("E1001", "scalar must be an object", path);
             return None;
@@ -2333,7 +2333,7 @@ impl IrDecoder {
         parts
     }
 
-    fn read_tail(&mut self, v: &Value, path: &str) -> Option<IrElseTail> {
+    pub(crate) fn read_tail(&mut self, v: &Value, path: &str) -> Option<IrElseTail> {
         let Some(m) = field_map(v) else {
             self.err("E1001", "else tail must be an object", path);
             return None;
@@ -2482,7 +2482,7 @@ impl IrDecoder {
         out
     }
 
-    fn read_expr(&mut self, v: &Value, path: &str) -> Option<IrExpr> {
+    pub(crate) fn read_expr(&mut self, v: &Value, path: &str) -> Option<IrExpr> {
         let Some(m) = field_map(v) else {
             self.err("E1001", "expression must be an object", path);
             return None;
@@ -2902,7 +2902,7 @@ impl IrDecoder {
         }
     }
 
-    fn read_member(&mut self, v: &Value, path: &str) -> Option<IrMember> {
+    pub(crate) fn read_member(&mut self, v: &Value, path: &str) -> Option<IrMember> {
         let Some(m) = field_map(v) else {
             self.err("E1001", "member must be an object", path);
             return None;
@@ -3071,7 +3071,7 @@ impl IrDecoder {
         })
     }
 
-    fn read_type(&mut self, v: &Value, path: &str) -> Option<IrType> {
+    pub(crate) fn read_type(&mut self, v: &Value, path: &str) -> Option<IrType> {
         let Some(m) = field_map(v) else {
             self.err("E1001", "type must be an object", path);
             return None;
@@ -3334,7 +3334,7 @@ impl IrDecoder {
         items
     }
 
-    fn read_decl(&mut self, v: &Value, path: &str) -> Option<IrDecl> {
+    pub(crate) fn read_decl(&mut self, v: &Value, path: &str) -> Option<IrDecl> {
         let Some(m) = field_map(v) else {
             self.err("E1001", "declaration must be an object", path);
             return None;
@@ -3722,7 +3722,7 @@ impl IrDecoder {
         })
     }
 
-    fn read_envelope(&mut self, v: &Value) -> Option<IrEnvelope> {
+    pub(crate) fn read_envelope(&mut self, v: &Value) -> Option<IrEnvelope> {
         let Some(m) = field_map(v) else {
             self.err("E1001", "IR root must be an object", "$");
             return None;
@@ -3878,7 +3878,7 @@ fn enc_origin(o: &IrOrigin) -> String {
     format!("{{{}}}", parts.join(","))
 }
 
-fn enc_scalar(s: &IrScalar) -> String {
+pub(crate) fn enc_scalar(s: &IrScalar) -> String {
     match s {
         IrScalar::Null => "{\"k\":\"null\"}".into(),
         IrScalar::Bool(b) => format!("{{\"k\":\"bool\",\"v\":{b}}}"),
@@ -4246,7 +4246,7 @@ fn enc_import_items(items: &[IrImportItem]) -> String {
     format!("[{}]", xs.join(","))
 }
 
-fn enc_decl(d: &IrDecl) -> String {
+pub(crate) fn enc_decl(d: &IrDecl) -> String {
     let mut p = Vec::new();
     match &d.body {
         IrDeclBody::Type {
@@ -4401,7 +4401,7 @@ fn enc_decl(d: &IrDecl) -> String {
     format!("{{{}}}", p.join(","))
 }
 
-fn enc_envelope_raw(envelope: &IrEnvelope) -> String {
+pub(crate) fn enc_envelope_raw(envelope: &IrEnvelope) -> String {
     let mods: Vec<String> = envelope
         .modules
         .iter()

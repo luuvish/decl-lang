@@ -65,6 +65,9 @@ pub mod ir_corpus;
 #[path = "../../examples/schema_corpus.rs"]
 #[allow(dead_code)]
 pub mod schema_corpus;
+#[path = "../../examples/transition_corpus.rs"]
+#[allow(dead_code)]
+pub mod transition_corpus;
 pub use api_corpus::{get, json_eq, json_of};
 pub use decl_lang::semantics::{read_json, Num, Value};
 use std::collections::HashMap;

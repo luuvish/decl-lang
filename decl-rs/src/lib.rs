@@ -28,6 +28,7 @@ pub mod schema;
 pub mod semantics;
 pub mod session;
 pub mod subsume;
+pub mod transition;
 pub mod yaml;
 
 /// Syntax-free semantic core and portable IR APIs.
@@ -38,6 +39,7 @@ pub mod core {
     pub use crate::json_schema::*;
     pub use crate::module::{link_modules, load_modules, ModuleUnit};
     pub use crate::schema::*;
+    pub use crate::transition::*;
 }
 
 // the high-level API, in the command line's vocabulary

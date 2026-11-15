@@ -72,3 +72,5 @@ export type Expr = AstExpr;
 export const Expr = schemaExpr;
 /** Loss-aware Draft 2020-12 JSON Schema bidirectional converter (`toJsonSchema`, `fromJsonSchema`, `exportHybridBundle`). */
 export * from './json-schema.ts';
+/** State transitions, persistent entity identities, diffs, bounded traces, 3-way merge, and adapters (`decl-transition/v1`). */
+export * from './transition.ts';

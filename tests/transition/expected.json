@@ -1,0 +1,909 @@
+[
+  {
+    "name": "ir_roundtrip_topology",
+    "parse_ok": true,
+    "roundtrip_identical": true,
+    "validate_issues": 0,
+    "transition_names": [
+      "add_service",
+      "add_link",
+      "scale_service",
+      "rebalance_replicas"
+    ],
+    "identity_types": [
+      "Service",
+      "Link"
+    ],
+    "entity_invariant_count": 3,
+    "state_portable": true,
+    "samples": [
+      {
+        "label": "key_order_invariant",
+        "equal": true,
+        "matches_expectation": true
+      },
+      {
+        "label": "negative_zero_canonical_equal",
+        "equal": true,
+        "matches_expectation": true
+      },
+      {
+        "label": "lossless_64bit_int_distinct",
+        "equal": false,
+        "matches_expectation": true
+      }
+    ]
+  },
+  {
+    "name": "ir_fail_closed_validation",
+    "variants": [
+      {
+        "label": "malformed_json",
+        "ok": false,
+        "stage": "parse",
+        "issues": [
+          {
+            "phase": "ir",
+            "code": "E1001",
+            "severity": "error",
+            "message": "invalid transition IR JSON",
+            "path": "$",
+            "decl_path": "$"
+          }
+        ]
+      },
+      {
+        "label": "unknown_version",
+        "ok": false,
+        "stage": "parse",
+        "issues": [
+          {
+            "phase": "ir",
+            "code": "E1001",
+            "severity": "error",
+            "message": "unsupported or missing transition_ir_version: \"2.0\"",
+            "path": "$.transition_ir_version",
+            "decl_path": "$"
+          }
+        ]
+      },
+      {
+        "label": "unknown_extension",
+        "ok": false,
+        "stage": "parse",
+        "issues": [
+          {
+            "phase": "ir",
+            "code": "E1003",
+            "severity": "error",
+            "message": "unsupported transition IR extension 'x-custom'",
+            "path": "$.extensions[0]",
+            "decl_path": "$"
+          }
+        ]
+      },
+      {
+        "label": "function_missing_compute",
+        "ok": false,
+        "stage": "parse",
+        "issues": [
+          {
+            "phase": "ir",
+            "code": "E1002",
+            "severity": "error",
+            "message": "functional transition 'step' requires compute",
+            "path": "$.transitions[0].compute",
+            "decl_path": "$"
+          }
+        ]
+      },
+      {
+        "label": "relation_with_compute",
+        "ok": false,
+        "stage": "parse",
+        "issues": [
+          {
+            "phase": "ir",
+            "code": "E1002",
+            "severity": "error",
+            "message": "relational transition 'step' must not define compute",
+            "path": "$.transitions[0].compute",
+            "decl_path": "$"
+          }
+        ]
+      },
+      {
+        "label": "invalid_float_identity_key",
+        "ok": false,
+        "stage": "compile",
+        "issues": [
+          {
+            "phase": "compile",
+            "code": "E4001",
+            "severity": "error",
+            "message": "identity key field 'Item.score' must be a non-float, non-nullable scalar or ref to a keyed entity",
+            "path": "$.identities[0].key",
+            "decl_path": "$"
+          }
+        ]
+      },
+      {
+        "label": "overlapping_dispatch_tags",
+        "ok": false,
+        "stage": "compile",
+        "issues": [
+          {
+            "phase": "compile",
+            "code": "E4013",
+            "severity": "error",
+            "message": "record union arms not discriminable in __EventDispatchUnion",
+            "path": "$",
+            "decl_path": "$"
+          },
+          {
+            "phase": "compile",
+            "code": "E4013",
+            "severity": "error",
+            "message": "overlapping dispatch tag type:{\"k\":\"string\",\"v\":\"ping\"} on transition 't2'",
+            "path": "$.transitions[1]",
+            "decl_path": "$"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "diff_stuttering_reflexive",
+    "ok": true,
+    "stuttering": true,
+    "has_changes": false,
+    "same_hash": true,
+    "by_type": {
+      "Service": {
+        "added": [],
+        "removed": [],
+        "moved": [],
+        "modified": [],
+        "unchanged": [
+          "auth",
+          "gw"
+        ]
+      },
+      "Link": {
+        "added": [],
+        "removed": [],
+        "moved": [],
+        "modified": [],
+        "unchanged": [
+          "lnk-1"
+        ]
+      }
+    },
+    "changes": [],
+    "issues": []
+  },
+  {
+    "name": "diff_reorder_services_false_diff_eliminated",
+    "ok": true,
+    "stuttering": false,
+    "has_changes": true,
+    "same_hash": false,
+    "by_type": {
+      "Service": {
+        "added": [],
+        "removed": [],
+        "moved": [
+          "auth",
+          "gw"
+        ],
+        "modified": [],
+        "unchanged": []
+      },
+      "Link": {
+        "added": [],
+        "removed": [],
+        "moved": [],
+        "modified": [],
+        "unchanged": [
+          "lnk-1"
+        ]
+      }
+    },
+    "changes": [
+      {
+        "type": "Service",
+        "key": "auth",
+        "status": "moved",
+        "moved": true,
+        "modified": false,
+        "before_path": "$.services[1]",
+        "after_path": "$.services[0]",
+        "modified_fields": []
+      },
+      {
+        "type": "Service",
+        "key": "gw",
+        "status": "moved",
+        "moved": true,
+        "modified": false,
+        "before_path": "$.services[0]",
+        "after_path": "$.services[1]",
+        "modified_fields": []
+      }
+    ],
+    "issues": []
+  },
+  {
+    "name": "silent_retargeting_caught_by_immutable",
+    "ok": false,
+    "incremental_matches_full": true,
+    "stuttering": false,
+    "before_hash_eq_after_hash": false,
+    "issues": [
+      {
+        "phase": "entity_invariant",
+        "code": "E6001",
+        "id": "TopologyTransitions.Link.stable_link_endpoints",
+        "severity": "error",
+        "message": "immutable field 'Link.source' changed for key \"lnk-1\"",
+        "path": "after.links[0].source",
+        "decl_path": "$.links[0].source",
+        "before_path": "$.links[0].source",
+        "after_path": "$.links[0].source",
+        "entity": {
+          "type": "Link",
+          "key": "lnk-1"
+        }
+      },
+      {
+        "phase": "entity_invariant",
+        "code": "E6001",
+        "id": "TopologyTransitions.Link.stable_link_endpoints",
+        "severity": "error",
+        "message": "immutable field 'Link.target' changed for key \"lnk-1\"",
+        "path": "after.links[0].target",
+        "decl_path": "$.links[0].target",
+        "before_path": "$.links[0].target",
+        "after_path": "$.links[0].target",
+        "entity": {
+          "type": "Link",
+          "key": "lnk-1"
+        }
+      }
+    ]
+  },
+  {
+    "name": "parent_scoped_identity_valid",
+    "ok": true,
+    "portable": true,
+    "has_hash": true,
+    "value": {
+      "routers": [
+        {
+          "id": "r1",
+          "ports": [
+            {
+              "name": "eth0",
+              "speed_gbps": 10
+            },
+            {
+              "name": "eth1",
+              "speed_gbps": 25
+            }
+          ]
+        },
+        {
+          "id": "r2",
+          "ports": [
+            {
+              "name": "eth0",
+              "speed_gbps": 100
+            }
+          ]
+        }
+      ]
+    },
+    "issues": []
+  },
+  {
+    "name": "parent_scoped_identity_duplicate_error",
+    "ok": false,
+    "portable": true,
+    "has_hash": false,
+    "issues": [
+      {
+        "phase": "identity",
+        "code": "E6001",
+        "id": "RouterPorts.PortItem.__unique_identity",
+        "severity": "error",
+        "message": "duplicate entity identity for 'PortItem' key \"r1/eth0\" (conflicts with $.routers[0].ports[0])",
+        "path": "before.routers[0].ports[1]",
+        "decl_path": "$.routers[0].ports[1]",
+        "before_path": "$.routers[0].ports[0]",
+        "after_path": "$.routers[0].ports[1]",
+        "entity": {
+          "type": "PortItem",
+          "key": "r1/eth0"
+        }
+      }
+    ]
+  },
+  {
+    "name": "apply_scale_service_lossless_and_derived",
+    "ok": true,
+    "portable": true,
+    "transition": "scale_service",
+    "stuttering": false,
+    "incremental_matches_full": true,
+    "after_state": {
+      "services": [
+        {
+          "id": "gw",
+          "host": "gw.internal",
+          "port": 8080,
+          "replicas": 2,
+          "revision": 1,
+          "quota_bytes": 1024,
+          "load_factor": 1,
+          "endpoint": "gw.internal:8080",
+          "inbound_count": 0
+        },
+        {
+          "id": "auth",
+          "host": "auth.internal",
+          "port": 9000,
+          "replicas": 4,
+          "revision": 2,
+          "quota_bytes": "9007199254740993",
+          "load_factor": 6,
+          "endpoint": "auth.internal:9000",
+          "inbound_count": 1
+        }
+      ],
+      "links": [
+        {
+          "id": "lnk-1",
+          "source": "$.services[0]",
+          "target": "$.services[1]"
+        }
+      ]
+    },
+    "after_state_json": "{\"services\":[{\"id\":\"gw\",\"host\":\"gw.internal\",\"port\":8080,\"replicas\":2,\"revision\":1,\"quota_bytes\":1024,\"load_factor\":1.0,\"endpoint\":\"gw.internal:8080\",\"inbound_count\":0},{\"id\":\"auth\",\"host\":\"auth.internal\",\"port\":9000,\"replicas\":4,\"revision\":2,\"quota_bytes\":9007199254740993,\"load_factor\":6.0,\"endpoint\":\"auth.internal:9000\",\"inbound_count\":1}],\"links\":[{\"id\":\"lnk-1\",\"source\":\"$.services[0]\",\"target\":\"$.services[1]\"}]}",
+    "diff_has_changes": true,
+    "warnings_count": 0,
+    "errors_count": 0,
+    "issues": []
+  },
+  {
+    "name": "apply_precondition_short_circuit",
+    "ok": false,
+    "portable": true,
+    "transition": "scale_service",
+    "stuttering": false,
+    "incremental_matches_full": true,
+    "warnings_count": 0,
+    "errors_count": 1,
+    "issues": [
+      {
+        "phase": "precondition",
+        "code": "E6001",
+        "id": "TopologyTransitions.scale_service.positive_replicas",
+        "severity": "error",
+        "message": "assert positive_replicas failed",
+        "path": "before",
+        "decl_path": "$",
+        "before_path": "$"
+      }
+    ]
+  },
+  {
+    "name": "apply_warning_propagates_non_fatal",
+    "ok": true,
+    "portable": true,
+    "transition": "scale_service",
+    "stuttering": false,
+    "incremental_matches_full": true,
+    "after_state": {
+      "services": [
+        {
+          "id": "gw",
+          "host": "gw.internal",
+          "port": 8080,
+          "replicas": 24,
+          "revision": 2,
+          "quota_bytes": 0,
+          "load_factor": 1,
+          "endpoint": "gw.internal:8080",
+          "inbound_count": 0
+        }
+      ],
+      "links": []
+    },
+    "after_state_json": "{\"services\":[{\"id\":\"gw\",\"host\":\"gw.internal\",\"port\":8080,\"replicas\":24,\"revision\":2,\"quota_bytes\":0,\"load_factor\":1.0,\"endpoint\":\"gw.internal:8080\",\"inbound_count\":0}],\"links\":[]}",
+    "diff_has_changes": true,
+    "warnings_count": 1,
+    "errors_count": 0,
+    "issues": [
+      {
+        "phase": "after_state",
+        "code": "W6001",
+        "id": "Service.scaled",
+        "severity": "warn",
+        "message": "replica count 24 exceeds 16",
+        "path": "after.services[0]",
+        "decl_path": "$.services[0]",
+        "after_path": "$.services[0]"
+      }
+    ]
+  },
+  {
+    "name": "relation_rebalance_valid",
+    "ok": true,
+    "transition": "rebalance_replicas",
+    "stuttering": false,
+    "incremental_matches_full": true,
+    "after_state": {
+      "services": [
+        {
+          "id": "gw",
+          "host": "gw.internal",
+          "port": 8080,
+          "replicas": 2,
+          "revision": 2,
+          "quota_bytes": 0,
+          "load_factor": 1,
+          "endpoint": "gw.internal:8080",
+          "inbound_count": 0
+        },
+        {
+          "id": "auth",
+          "host": "auth.internal",
+          "port": 9000,
+          "replicas": 4,
+          "revision": 2,
+          "quota_bytes": 0,
+          "load_factor": 1,
+          "endpoint": "auth.internal:9000",
+          "inbound_count": 0
+        },
+        {
+          "id": "bw",
+          "host": "bw.internal",
+          "port": 9001,
+          "replicas": 3,
+          "revision": 1,
+          "quota_bytes": 0,
+          "load_factor": 1,
+          "endpoint": "bw.internal:9001",
+          "inbound_count": 0
+        }
+      ],
+      "links": []
+    },
+    "issues": []
+  },
+  {
+    "name": "relation_frame_unmentioned_entity_violation",
+    "ok": false,
+    "transition": "rebalance_replicas",
+    "stuttering": false,
+    "incremental_matches_full": true,
+    "issues": [
+      {
+        "phase": "frame",
+        "code": "E6001",
+        "id": "TopologyTransitions.rebalance_replicas.__frame",
+        "severity": "error",
+        "message": "frame policy forbids modifying 'Service' key \"bw\" field 'replicas' in 'rebalance_replicas'",
+        "path": "after.services[2].replicas",
+        "decl_path": "$.services[2].replicas",
+        "before_path": "$.services[2].replicas",
+        "after_path": "$.services[2].replicas",
+        "entity": {
+          "type": "Service",
+          "key": "bw"
+        }
+      }
+    ]
+  },
+  {
+    "name": "relation_frame_forbid_add_violation",
+    "ok": false,
+    "transition": "rebalance_replicas",
+    "stuttering": false,
+    "incremental_matches_full": true,
+    "issues": [
+      {
+        "phase": "frame",
+        "code": "E6001",
+        "id": "TopologyTransitions.rebalance_replicas.__frame",
+        "severity": "error",
+        "message": "frame policy forbids adding 'Service' key \"extra\" in 'rebalance_replicas'",
+        "path": "after.services[2]",
+        "decl_path": "$.services[2]",
+        "after_path": "$.services[2]",
+        "entity": {
+          "type": "Service",
+          "key": "extra"
+        }
+      }
+    ]
+  },
+  {
+    "name": "relation_postcondition_sum_violation",
+    "ok": false,
+    "transition": "rebalance_replicas",
+    "stuttering": false,
+    "incremental_matches_full": true,
+    "issues": [
+      {
+        "phase": "postcondition",
+        "code": "E6001",
+        "id": "TopologyTransitions.rebalance_replicas.conserve_total_replicas",
+        "severity": "error",
+        "message": "assert conserve_total_replicas failed",
+        "path": "after",
+        "decl_path": "$",
+        "after_path": "$"
+      }
+    ]
+  },
+  {
+    "name": "function_deterministic_match_divergence",
+    "ok": false,
+    "transition": "scale_service",
+    "stuttering": false,
+    "incremental_matches_full": true,
+    "issues": [
+      {
+        "phase": "postcondition",
+        "code": "E6001",
+        "id": "TopologyTransitions.scale_service.__deterministic_match",
+        "severity": "error",
+        "message": "observed after state does not match deterministic compute() output of 'scale_service'",
+        "path": "after",
+        "decl_path": "$",
+        "after_path": "$"
+      }
+    ]
+  },
+  {
+    "name": "invariants_strict_valid_all_incremented",
+    "ok": true,
+    "incremental_matches_full": true,
+    "stuttering": false,
+    "before_hash_eq_after_hash": false,
+    "issues": []
+  },
+  {
+    "name": "invariants_stuttering_law_strictly_increasing_fails",
+    "ok": false,
+    "incremental_matches_full": true,
+    "stuttering": true,
+    "before_hash_eq_after_hash": true,
+    "issues": [
+      {
+        "phase": "entity_invariant",
+        "code": "E6001",
+        "id": "StrictInvariants.Node.strict_gen",
+        "severity": "error",
+        "message": "assert strict_gen failed",
+        "path": "after.nodes[0].gen",
+        "decl_path": "$.nodes[0].gen",
+        "before_path": "$.nodes[0].gen",
+        "after_path": "$.nodes[0].gen",
+        "entity": {
+          "type": "Node",
+          "key": "n1"
+        }
+      },
+      {
+        "phase": "entity_invariant",
+        "code": "E6001",
+        "id": "StrictInvariants.Node.strict_gen",
+        "severity": "error",
+        "message": "assert strict_gen failed",
+        "path": "after.nodes[1].gen",
+        "decl_path": "$.nodes[1].gen",
+        "before_path": "$.nodes[1].gen",
+        "after_path": "$.nodes[1].gen",
+        "entity": {
+          "type": "Node",
+          "key": "n2"
+        }
+      }
+    ]
+  },
+  {
+    "name": "invariants_on_added_and_on_removed",
+    "ok": false,
+    "incremental_matches_full": true,
+    "stuttering": false,
+    "before_hash_eq_after_hash": false,
+    "issues": [
+      {
+        "phase": "entity_invariant",
+        "code": "E6001",
+        "id": "StrictInvariants.Node.node_added_gen",
+        "severity": "error",
+        "message": "assert node_added_gen failed",
+        "path": "after.nodes[1]",
+        "decl_path": "$.nodes[1]",
+        "after_path": "$.nodes[1]",
+        "entity": {
+          "type": "Node",
+          "key": "n3"
+        }
+      },
+      {
+        "phase": "entity_invariant",
+        "code": "E6001",
+        "id": "StrictInvariants.Node.node_remove_inactive",
+        "severity": "error",
+        "message": "assert node_remove_inactive failed",
+        "path": "before.nodes[1]",
+        "decl_path": "$.nodes[1]",
+        "before_path": "$.nodes[1]",
+        "entity": {
+          "type": "Node",
+          "key": "n2"
+        }
+      }
+    ]
+  },
+  {
+    "name": "invariants_referrers_external_edge_retarget",
+    "ok": false,
+    "incremental_matches_full": true,
+    "stuttering": false,
+    "before_hash_eq_after_hash": false,
+    "issues": [
+      {
+        "phase": "entity_invariant",
+        "code": "E6001",
+        "id": "StrictInvariants.Node.node_matched_rules",
+        "severity": "error",
+        "message": "assert node_matched_rules failed",
+        "path": "after.nodes[0]",
+        "decl_path": "$.nodes[0]",
+        "before_path": "$.nodes[0]",
+        "after_path": "$.nodes[0]",
+        "entity": {
+          "type": "Node",
+          "key": "n1"
+        }
+      }
+    ]
+  },
+  {
+    "name": "trace_simulate_three_steps",
+    "ok": true,
+    "states_count": 4,
+    "hashes_count": 4,
+    "steps_ok": [
+      {
+        "index": 0,
+        "ok": true,
+        "transition": "add_service",
+        "stuttering": false
+      },
+      {
+        "index": 1,
+        "ok": true,
+        "transition": "add_link",
+        "stuttering": false
+      },
+      {
+        "index": 2,
+        "ok": true,
+        "transition": "scale_service",
+        "stuttering": false
+      }
+    ],
+    "final_state": {
+      "services": [
+        {
+          "id": "gw",
+          "host": "gw.internal",
+          "port": 8080,
+          "replicas": 2,
+          "revision": 1,
+          "quota_bytes": 0,
+          "load_factor": 1,
+          "endpoint": "gw.internal:8080",
+          "inbound_count": 0
+        },
+        {
+          "id": "auth",
+          "host": "auth.internal",
+          "port": 9000,
+          "replicas": 4,
+          "revision": 2,
+          "quota_bytes": 0,
+          "load_factor": 1,
+          "endpoint": "auth.internal:9000",
+          "inbound_count": 1
+        }
+      ],
+      "links": [
+        {
+          "id": "lnk-1",
+          "source": "$.services[0]",
+          "target": "$.services[1]"
+        }
+      ]
+    },
+    "issues": []
+  },
+  {
+    "name": "trace_check_three_steps",
+    "ok": true,
+    "states_count": 4,
+    "steps_ok": [
+      {
+        "index": 0,
+        "ok": true,
+        "transition": "add_service"
+      },
+      {
+        "index": 1,
+        "ok": true,
+        "transition": "add_link"
+      },
+      {
+        "index": 2,
+        "ok": true,
+        "transition": "scale_service"
+      }
+    ],
+    "issues": []
+  },
+  {
+    "name": "trace_max_steps_guard",
+    "ok": false,
+    "states_count": 1,
+    "hashes_count": 1,
+    "steps_ok": [],
+    "issues": [
+      {
+        "phase": "event",
+        "code": "E6001",
+        "id": "TopologyTransitions.__max_steps",
+        "severity": "error",
+        "message": "trace length 2 exceeds maxSteps=1",
+        "path": "event",
+        "decl_path": "$"
+      }
+    ]
+  },
+  {
+    "name": "merge_disjoint_entities_clean",
+    "ok": true,
+    "policy": "disjoint_entity_merge",
+    "incremental_matches_full": true,
+    "merged_state": {
+      "services": [
+        {
+          "id": "gw",
+          "host": "gw.internal",
+          "port": 8080,
+          "replicas": 4,
+          "revision": 2,
+          "quota_bytes": 0,
+          "load_factor": 1,
+          "endpoint": "gw.internal:8080",
+          "inbound_count": 0
+        },
+        {
+          "id": "auth",
+          "host": "auth.internal",
+          "port": 9000,
+          "replicas": 5,
+          "revision": 2,
+          "quota_bytes": 0,
+          "load_factor": 1,
+          "endpoint": "auth.internal:9000",
+          "inbound_count": 0
+        }
+      ],
+      "links": []
+    },
+    "conflicts": [],
+    "issues": []
+  },
+  {
+    "name": "merge_same_field_write_conflict",
+    "ok": false,
+    "policy": "disjoint_entity_merge",
+    "incremental_matches_full": true,
+    "merged_state": {
+      "services": [
+        {
+          "id": "gw",
+          "host": "gw.internal",
+          "port": 8080,
+          "replicas": 4,
+          "revision": 2,
+          "quota_bytes": 0,
+          "load_factor": 1,
+          "endpoint": "gw.internal:8080",
+          "inbound_count": 0
+        }
+      ],
+      "links": []
+    },
+    "conflicts": [
+      {
+        "kind": "modify_modify",
+        "entity_type": "Service",
+        "key": "gw",
+        "field": "replicas",
+        "path": "$.services[0].replicas",
+        "decl_path": "$.services[0].replicas",
+        "base": 2,
+        "left": 4,
+        "right": 8,
+        "message": "conflicting concurrent updates to 'Service'[\"gw\"].replicas"
+      }
+    ],
+    "issues": [
+      {
+        "phase": "frame",
+        "code": "E6001",
+        "id": "TopologyTransitions.__merge_conflict",
+        "severity": "error",
+        "message": "conflicting concurrent updates to 'Service'[\"gw\"].replicas",
+        "path": "$.services[0].replicas",
+        "decl_path": "$.services[0].replicas",
+        "entity": {
+          "type": "Service",
+          "key": "gw"
+        }
+      }
+    ]
+  },
+  {
+    "name": "merge_remove_target_vs_add_link_dangling_ref",
+    "ok": false,
+    "policy": "disjoint_entity_merge",
+    "incremental_matches_full": true,
+    "conflicts": [],
+    "issues": [
+      {
+        "phase": "after_state",
+        "code": "E6002",
+        "severity": "error",
+        "message": "dangling reference $.__deleted_entity.Service[\"auth\"]",
+        "path": "after.links[0].target",
+        "decl_path": "$.links[0].target",
+        "after_path": "$.links[0].target"
+      }
+    ]
+  },
+  {
+    "name": "merge_optimistic_serialize_stale_hash",
+    "ok": false,
+    "policy": "optimistic_serialize",
+    "incremental_matches_full": true,
+    "conflicts": [
+      {
+        "kind": "modify_modify",
+        "path": "$",
+        "decl_path": "$",
+        "base": "a82972a47bd99614502b5a64c119a089162b1dc0d8b0a71d72309722a05a4cb2",
+        "message": "optimistic_serialize expected base hash sha256:0000000000000000000000000000000000000000000000000000000000000000 but observed a82972a47bd99614502b5a64c119a089162b1dc0d8b0a71d72309722a05a4cb2"
+      }
+    ],
+    "issues": [
+      {
+        "phase": "frame",
+        "code": "E6001",
+        "id": "TopologyTransitions.__optimistic_serialize",
+        "severity": "error",
+        "message": "optimistic_serialize expected base hash sha256:0000000000000000000000000000000000000000000000000000000000000000 but observed a82972a47bd99614502b5a64c119a089162b1dc0d8b0a71d72309722a05a4cb2",
+        "path": "$",
+        "decl_path": "$"
+      }
+    ]
+  }
+]

@@ -10,6 +10,7 @@ import {
   IR_VERSION,
   validateIrEnvelope,
   type IrAnnotation,
+  type IrArrItem,
   type IrDecl,
   type IrElseTail,
   type IrEnvelope,
@@ -263,7 +264,7 @@ export function liftLiteralToIr(val: unknown, floatHint?: boolean): IrExpr {
   if (Array.isArray(val)) {
     return {
       e: 'arr',
-      items: val.map((item) => ({ spread: false, expr: liftLiteralToIr(item) })),
+      items: val.map((item) => ({ spread: false, expr: toIrExpr(item) })),
     };
   }
   if (typeof val === 'object') {
@@ -271,13 +272,13 @@ export function liftLiteralToIr(val: unknown, floatHint?: boolean): IrExpr {
       e: 'obj',
       entries: Object.entries(val as Record<string, unknown>)
         .filter(([, v]) => v !== undefined)
-        .map(([key, v]) => ({ kind: 'kv' as const, key, val: liftLiteralToIr(v) })),
+        .map(([key, v]) => ({ kind: 'kv' as const, key, val: toIrExpr(v) })),
     };
   }
   throw new Error(`cannot lift value of type ${typeof val} into IrExpr`);
 }
 
-function toIrExpr(val: unknown, floatHint?: boolean): IrExpr {
+export function toIrExpr(val: unknown, floatHint?: boolean): IrExpr {
   if (val instanceof SchemaExpr) return val.ir;
   if (isIrExprObj(val)) return val;
   return liftLiteralToIr(val, floatHint);
@@ -480,13 +481,50 @@ export class SchemaExpr<T = unknown> {
       extraRefs,
     );
   }
+
+  concat<Elem = unknown>(items: ExprLike<Elem>[] | ExprLike<Elem[]>): SchemaExpr<Elem[]> {
+    const refs: TSchema<any, any, any>[] = [...this.refs];
+    if (Array.isArray(items)) {
+      const irItems: IrArrItem[] = [{ spread: true, expr: this.ir }];
+      for (const it of items) {
+        collectRefsFromValue(it, refs);
+        irItems.push({ spread: false, expr: toIrExpr(it) });
+      }
+      return new SchemaExpr({ e: 'arr', items: irItems }, refs);
+    }
+    collectRefsFromValue(items, refs);
+    return new SchemaExpr(
+      {
+        e: 'arr',
+        items: [
+          { spread: true, expr: this.ir },
+          { spread: true, expr: toIrExpr(items) },
+        ],
+      },
+      refs,
+    );
+  }
+}
+
+function collectRefsFromValue(val: unknown, out: TSchema<any, any, any>[]): void {
+  if (val instanceof SchemaExpr) {
+    out.push(...val.refs);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectRefsFromValue(item, out);
+    return;
+  }
+  if (val && typeof val === 'object' && !(SchemaKind in val) && !isIrExprObj(val)) {
+    for (const v of Object.values(val as Record<string, unknown>)) {
+      collectRefsFromValue(v, out);
+    }
+  }
 }
 
 function collectRefsFromEntries(entries: Record<string, ExprLike<any>>): TSchema<any, any, any>[] {
   const out: TSchema<any, any, any>[] = [];
-  for (const v of Object.values(entries)) {
-    if (v instanceof SchemaExpr) out.push(...v.refs);
-  }
+  for (const v of Object.values(entries)) collectRefsFromValue(v, out);
   return out;
 }
 
@@ -591,6 +629,24 @@ export const Expr = {
       { e: 'if', c: toIrExpr(cond), t: toIrExpr(tBranch), f: toIrExpr(fBranch) },
       refs,
     );
+  },
+  not: (x: ExprLike<boolean>): SchemaExpr<boolean> => {
+    const refs: TSchema<any, any, any>[] = [];
+    collectRefsFromValue(x, refs);
+    return new SchemaExpr({ e: 'un', op: '!', x: toIrExpr(x) }, refs);
+  },
+  in: (item: ExprLike<any>, container: ExprLike<any>): SchemaExpr<boolean> => {
+    const refs: TSchema<any, any, any>[] = [];
+    collectRefsFromValue(item, refs);
+    collectRefsFromValue(container, refs);
+    return new SchemaExpr({ e: 'bin', op: 'in', l: toIrExpr(item), r: toIrExpr(container) }, refs);
+  },
+  with: <T>(
+    base: ExprLike<T>,
+    patch: Record<string, ExprLike<any>> | SchemaExpr<any>,
+  ): SchemaExpr<T> => {
+    const baseExpr = base instanceof SchemaExpr ? base : new SchemaExpr<T>(toIrExpr(base));
+    return baseExpr.with(patch);
   },
   spread: <T>(expr: ExprLike<T>): SpreadItem<T> => ({
     __spread: true,
@@ -4171,7 +4227,7 @@ function coreScalarToJs(val: CoreValue): unknown {
 }
 
 // Schema-guided conversion from JS host input -> CoreValue
-function jsToCoreValue(
+export function jsToCoreValue(
   val: unknown,
   schema: TSchema<any, any, any> | undefined,
   schemasByName: Map<string, TSchema<any, any, any>>,
@@ -4247,7 +4303,7 @@ function resolveSchemaTarget(
 }
 
 // Convert CoreValue -> JS host value, enforcing JS safe integer boundary for Type.Integer/Uint
-function coreValueToHost(
+export function coreValueToHost(
   val: CoreValue,
   schema: TSchema<any, any, any> | undefined,
   schemasByName: Map<string, TSchema<any, any, any>>,

@@ -7,7 +7,7 @@ vocabulary; the modules it is built from (parse, semantics, subsume, infer,
 checker, engine, module, package, fmt, conformance, session, repl,
 pipeline, lsp, cli) are importable as well."""
 
-from . import core, json_schema, schema
+from . import core, json_schema, schema, transition
 
 # the render module is loaded before the function of the same name below
 # takes the package attribute; a later import of the module leaves it
@@ -42,5 +42,6 @@ __all__ = [
     "schema",
     "to_json",
     "to_yaml",
+    "transition",
     "validate",
 ]

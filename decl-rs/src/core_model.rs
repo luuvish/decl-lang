@@ -4140,6 +4140,10 @@ impl CompiledModel {
         &self.programs_cache
     }
 
+    pub(crate) fn linked_entry(&self) -> &Rc<Module> {
+        &self.linked_entry
+    }
+
     /// Return the compile-time bidirectional dependency graph across types, members, constraints, diagnostics, bounds, and refs.
     pub fn dependencies(&self, strip_root: Option<&StripRootSpec>) -> StaticDependencyGraph {
         let key = strip_root
