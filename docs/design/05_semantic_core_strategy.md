@@ -431,6 +431,17 @@ or alter the roadmap's completed phase statuses.
 | H | Implement transitions and integration | Checks, diagnostics, host adapters | Transition conformance and integration cases pass |
 | I | Expose MCP and agent interfaces | Tool contracts and describe/validate/repair workflows | Appropriate permissions, reproducibility, and diagnostic quality |
 
+### 11.1 Implementation record (Work Packages A–I)
+
+All technical work packages and decision gates A–I have been designed, implemented across `decl-ts`, `decl-rs`, and `decl-py` with zero new mandatory dependencies, and verified byte-identical under `tests/parity/differential.py` (`make verify`):
+
+- **A–D (Stage 1 — Semantic Core & `decl-ir/v1`):** [06. Stage 1: Semantic Core Separation](06_stage1_semantic_core.md), portable `ir` + `core_model` separation, `CompiledModel`, lossless `CoreValue` JSON boundary, and `tests/ir/` parity corpus.
+- **E–F (Stage 2 — Schema, JSON Schema 2020-12, Dependency Graphs & Validator Benchmarks):** [07. Stage 2: Schema and Validator Integration](07_stage2_schema_integration.md), `schema` (`Type.*`, `Expr`, `TypeCompiler`, structural fast path, host adapters) + `json_schema` bidirectional bridges, `tests/schema/` corpus, and cross-language benchmark measurements in [Performance](../PERFORMANCE.md#50-stage-2-validator-comparison-and-hot-path-optimization-2026-11-15).
+- **G–H (Stage 3 — State Transitions, Persistent Identity, 3-Way Merge & Host Adapters):** [08. Stage 3: State Transitions and Temporal Semantics](08_stage3_state_transitions.md), `decl-transition/v1` contracts, identity-aware `StateDiff` with stuttering detection, 6-phase execution + `frame` policies, 3-way `checkConcurrentMerge`, pure reducers/guards/updaters, `tests/transition/` corpus, and incremental benchmarks in [Performance](../PERFORMANCE.md#51-stage-3-state-transitions-and-incremental-stuttering-skip-benchmarks-2026-11-15).
+- **I (Stage 4 — AI Agent Workspace, Authority & Anti-Weakening Gates, Audit Chain & MCP):** [09. Stage 4: AI Agents and MCP Integration](09_stage4_mcp_agent_tools.md), [AI agents and MCP](../tooling/06_mcp.md), `AgentWorkspace`, orthogonal `AuthorityPolicy` permissions + `computeRuleDelta` anti-rule-weakening gate, SHA-256 `AuditRecord` chain, `McpServerCore` + `decl mcp` stdio host, and `tests/mcp/` (`== mcp:` + `== mcp-stdio:`) parity.
+
+Notice this implementation record closes the technical/engineering gates A–I under repository verification; the commercial and willingness-to-pay hypotheses in §9 remain empirical product questions outside conformance testing.
+
 The first proposed work is a boundary analysis and a minimal Core/IR contract.
 It precedes new public builders or temporal features. TypeScript-first work in
 C and the faithful ports in D follow the repository's rule that observable

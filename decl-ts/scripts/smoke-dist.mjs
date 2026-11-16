@@ -2,7 +2,7 @@
 // `npm pack` the tarball, install it into a scratch project, and drive
 // the installed `decl` / `decl-lsp` binaries and the library entry.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -218,21 +218,157 @@ check(
   mcpVer.stderr + mcpVer.stdout,
 );
 
+const mcpSessionInput =
+  [
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26' },
+    }),
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'model_evaluate', arguments: { model_id: 't' } },
+    }),
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'policy_register_model', arguments: { model_id: 't', model_ir_json: '{}' } },
+    }),
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'audit_log', arguments: {} },
+    }),
+  ].join('\n') + '\n';
+const mcpStdio = spawnSync(
+  bin,
+  ['mcp', '--model', `t=${join(dir, 't.decl')}`, '--rule-policy', 'locked'],
+  {
+    encoding: 'utf8',
+    env,
+    input: mcpSessionInput,
+    timeout: 20000,
+  },
+);
+let mcpStdioOk = mcpStdio.status === 0;
+if (mcpStdioOk) {
+  try {
+    const resLines = mcpStdio.stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    mcpStdioOk =
+      resLines.length === 4 &&
+      resLines[0]?.result?.protocolVersion === '2025-03-26' &&
+      resLines[1]?.result?.structuredContent?.ok === true &&
+      resLines[1]?.result?.structuredContent?.outputs?.t?.b === 42 &&
+      resLines[2]?.result?.isError === true &&
+      resLines[2]?.result?.structuredContent?.error?.code === 'AUTH_RULE_LOCKED' &&
+      resLines[3]?.result?.structuredContent?.chain_valid === true &&
+      resLines[3]?.result?.structuredContent?.denied_count === 1;
+  } catch {
+    mcpStdioOk = false;
+  }
+}
+check(
+  'installed decl mcp stdio session enforces locked policy and audit chain',
+  mcpStdioOk,
+  mcpStdio.stderr + mcpStdio.stdout,
+);
+
 writeFileSync(
   join(dir, 'core-mcp.mjs'),
   `
-import { AgentWorkspace, McpServerCore, Type, TypeCompiler } from 'decl-lang/core';
-const Box = Type.Object({ n: Type.Integer({ minimum: 1 }) }, { name: 'Box' });
+import {
+  AgentWorkspace,
+  Assert,
+  Expr,
+  McpServerCore,
+  Transition,
+  Type,
+  TypeCompiler,
+  tpl,
+} from 'decl-lang/core';
+const Port = Type.Object(
+  { name: Type.String(), vlan: Type.Integer({ minimum: 1, maximum: 4094 }) },
+  ($) => ({
+    derived: { effective_vlan: [Type.Integer(), $.vlan] },
+    asserts: [
+      Assert('no_reserved_vlan', Expr.name('effective_vlan').ne(1002), {
+        severity: 'error',
+        message: tpl\`vlan \${$.vlan} is reserved\`,
+      }),
+    ],
+  }),
+  { name: 'PortConfig' },
+);
+const Item = Type.Object({ id: Type.String(), count: Type.Integer({ minimum: 0 }) }, { name: 'Item' });
+const Counter = Type.Object({ items: Type.Array(Item) }, { name: 'Counter' });
+const Bump = Type.Object({ type: Type.Literal('bump'), id: Type.String(), delta: Type.Integer() }, { name: 'Bump' });
+const contract = Transition.define({
+  name: 'SmokeMcpCounter',
+  state: Counter,
+  event: Bump,
+  types: { Item, Counter, Bump },
+  identities: [Transition.identity(Item, ['id'])],
+  transitions: {
+    bump: Transition.fn({
+      tagField: 'type',
+      tagValue: 'bump',
+      event: Bump,
+      preconditions: ({ event }) => [Assert('pos_delta', event.delta.ge(1))],
+      compute: ({ before, event }) =>
+        Expr.with(before, {
+          items: Expr.comp([{ iter: before.items, as: 'c' }], (c) =>
+            Expr.if(c.prop('id').eq(event.id), Expr.with(c, { count: c.prop('count').add(event.delta) }), c),
+          ),
+        }),
+    }),
+  },
+});
 const ws = new AgentWorkspace({ policy: { rule_policy: 'locked' } });
-ws.registerSchema('box', TypeCompiler.compile(Box));
+ws.registerSchema('port', TypeCompiler.compile(Port));
+ws.registerTransition('counter', contract);
+const openaiTools = ws.toToolDefinitions('openai');
+const toolNamesOk =
+  openaiTools.every((t) => /^[a-zA-Z0-9_-]{1,64}$/.test(t.function.name)) &&
+  !openaiTools.some((t) => t.function.name.startsWith('policy_register_'));
 const srv = new McpServerCore(ws);
-const resp = JSON.parse(srv.handleLine(JSON.stringify({
+const exp = JSON.parse(srv.handleLine(JSON.stringify({
   jsonrpc: '2.0',
   id: 1,
   method: 'tools/call',
-  params: { name: 'model_validate', arguments: { model_id: 'box', value: { n: 2 } } },
-})));
-console.log(JSON.stringify({ ok: resp.result.structuredContent.ok, chain: ws.verifyAuditChain() }));
+  params: { name: 'model_explain', arguments: { model_id: 'port', value: { name: 'eth0', vlan: 1002 } } },
+}))).result.structuredContent;
+const tr = JSON.parse(srv.handleLine(JSON.stringify({
+  jsonrpc: '2.0',
+  id: 2,
+  method: 'tools/call',
+  params: {
+    name: 'transition_check',
+    arguments: {
+      transition_id: 'counter',
+      operation: 'check',
+      transition: 'bump',
+      before: { items: [{ id: 'a', count: 1 }] },
+      event: { type: 'bump', id: 'a', delta: 2 },
+      after: { items: [{ id: 'a', count: 3 }] },
+    },
+  },
+}))).result.structuredContent;
+console.log(JSON.stringify({
+  toolNamesOk,
+  explainOk: exp.ok === false,
+  hasEditableVlan: exp.editable_inputs.some((x) => x.member === 'vlan'),
+  hasNonEditableDerived: exp.non_editable_slots.some((x) => x.member === 'effective_vlan' && x.member_kind === 'derived'),
+  transitionOk: tr.ok === true,
+  chain: ws.verifyAuditChain(),
+}));
 `,
 );
 const stage4Lib = spawnSync('node', [join(dir, 'core-mcp.mjs')], {
@@ -240,10 +376,15 @@ const stage4Lib = spawnSync('node', [join(dir, 'core-mcp.mjs')], {
   cwd: dir,
 });
 check(
-  'decl-lang/core Stage 4 AgentWorkspace & McpServerCore run without initParser',
-  stage4Lib.status === 0 && stage4Lib.stdout.trim() === '{"ok":true,"chain":true}',
+  'decl-lang/core Stage 4 AgentWorkspace & McpServerCore workflow runs without initParser',
+  stage4Lib.status === 0 &&
+    stage4Lib.stdout.trim() ===
+      '{"toolNamesOk":true,"explainOk":true,"hasEditableVlan":true,"hasNonEditableDerived":true,"transitionOk":true,"chain":true}',
   stage4Lib.stderr + stage4Lib.stdout,
 );
+
+rmSync(tarball, { force: true });
+rmSync(dir, { recursive: true, force: true });
 
 console.log(`\nTOTAL ${pass} ok, ${fail} failed`);
 process.exitCode = fail > 0 ? 1 : 0;

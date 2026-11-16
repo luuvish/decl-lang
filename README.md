@@ -68,6 +68,7 @@ decl evaluate cfg.decl --input deployed=doc.json --output deployed   # bind a do
 decl validate cfg.decl --input deployed=doc.json --expect-errors E4001
 decl fmt --check src/*.decl                # canonical formatting
 decl repl site.decl                        # an interactive session over the module (docs/tooling/02_repl.md)
+decl mcp --model cfg=cfg.decl              # MCP server over stdio for AI agent validation & repair (docs/tooling/06_mcp.md)
 ```
 
 Python users also get an API (`decl.evaluate`, `decl.check`,

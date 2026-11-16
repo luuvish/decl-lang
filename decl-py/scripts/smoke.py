@@ -28,9 +28,11 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 def sh(
-    *cmd: str, cwd: str | Path | None = None, env: dict | None = None
+    *cmd: str, cwd: str | Path | None = None, env: dict | None = None, stdin: str | None = None
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(list(cmd), cwd=cwd, env=env, capture_output=True, text=True, check=False)
+    return subprocess.run(
+        list(cmd), cwd=cwd, env=env, input=stdin, capture_output=True, text=True, check=False
+    )
 
 
 wheels = sorted((HERE / "dist").glob("decl_lang-*.whl"))
@@ -193,6 +195,125 @@ print(json.dumps({
         str(s3) + r.stderr[-300:],
     )
 
+    stage4_prog = """
+import json, re, sys
+from decl.core import AgentWorkspace, Assert, Expr, F, McpServerCore, Transition, Type, TypeCompiler, tpl
+import decl.mcp
+isolated = (
+    "decl.parse" not in sys.modules
+    and "decl._tree_sitter" not in sys.modules
+    and "tree_sitter" not in sys.modules
+)
+port = Type.Object(
+    {"name": Type.String(), "vlan": Type.Integer(minimum=1, maximum=4094)},
+    derived={"effective_vlan": (Type.Integer(), F.vlan)},
+    asserts=[
+        Assert(
+            "no_reserved_vlan",
+            Expr.name("effective_vlan").ne(1002),
+            severity="error",
+            message=tpl("vlan ", F.vlan, " is reserved"),
+        )
+    ],
+    name="PortConfig",
+)
+item = Type.Object({"id": Type.String(), "count": Type.Integer(minimum=0)}, name="Item")
+counter = Type.Object({"items": Type.Array(item)}, name="Counter")
+bump = Type.Object({"type": Type.Literal("bump"), "id": Type.String(), "delta": Type.Integer()}, name="Bump")
+contract = Transition.define(
+    name="SmokeMcpCounter",
+    state=counter,
+    event=bump,
+    types={"Item": item, "Counter": counter, "Bump": bump},
+    identities=[Transition.identity(item, ["id"])],
+    transitions={
+        "bump": Transition.fn(
+            tag_field="type",
+            tag_value="bump",
+            event=bump,
+            preconditions=lambda c: [Assert("pos_delta", c.event.delta.ge(1))],
+            compute=lambda c: c.before.with_(
+                {
+                    "items": c.before.items.select(
+                        lambda it: Expr.if_(
+                            it.prop("id").eq(c.event.id),
+                            it.with_({"count": it.prop("count").add(c.event.delta)}),
+                            it,
+                        ),
+                        as_="it",
+                    )
+                }
+            ),
+        )
+    },
+)
+ws = AgentWorkspace(policy={"rule_policy": "locked"})
+ws.register_schema("port", TypeCompiler.compile(port))
+ws.register_transition("counter", contract)
+openai_tools = ws.to_tool_definitions("openai")
+tool_names_ok = (
+    all(re.match(r"^[a-zA-Z0-9_-]{1,64}$", t["function"]["name"]) for t in openai_tools)
+    and not any(t["function"]["name"].startswith("policy_register_") for t in openai_tools)
+)
+srv = McpServerCore(ws)
+exp = json.loads(srv.handle_line(json.dumps({
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {"name": "model_explain", "arguments": {"model_id": "port", "value": {"name": "eth0", "vlan": 1002}}},
+})))["result"]["structuredContent"]
+denied = json.loads(srv.handle_line(json.dumps({
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {"name": "policy_register_model", "arguments": {"model_id": "port", "model_ir_json": "{}"}},
+})))["result"]
+tr = json.loads(srv.handle_line(json.dumps({
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+        "name": "transition_check",
+        "arguments": {
+            "transition_id": "counter",
+            "operation": "check",
+            "transition": "bump",
+            "before": {"items": [{"id": "a", "count": 1}]},
+            "event": {"type": "bump", "id": "a", "delta": 2},
+            "after": {"items": [{"id": "a", "count": 3}]},
+        },
+    },
+})))["result"]["structuredContent"]
+print(json.dumps({
+    "isolated": isolated,
+    "tool_names_ok": tool_names_ok,
+    "explain_ok": exp["ok"] is False,
+    "editable_vlan": any(x["member"] == "vlan" for x in exp["editable_inputs"]),
+    "non_editable_derived": any(x["member"] == "effective_vlan" and x["member_kind"] == "derived" for x in exp["non_editable_slots"]),
+    "locked_denied": denied["isError"] is True and denied["structuredContent"]["error"]["code"] == "AUTH_RULE_LOCKED",
+    "transition_ok": tr["ok"] is True,
+    "chain_valid": ws.verify_audit_chain(),
+}))
+"""
+    r = sh(str(py), "-c", stage4_prog)
+    s4 = json.loads(r.stdout.strip() or "{}") if r.returncode == 0 else {}
+    check(
+        "stage4 decl.mcp imports without parser/_tree_sitter",
+        s4.get("isolated") is True,
+        r.stderr[-300:],
+    )
+    check(
+        "decl.mcp AgentWorkspace & McpServerCore workflow passes",
+        s4.get("tool_names_ok") is True
+        and s4.get("explain_ok") is True
+        and s4.get("editable_vlan") is True
+        and s4.get("non_editable_derived") is True
+        and s4.get("locked_denied") is True
+        and s4.get("transition_ok") is True
+        and s4.get("chain_valid") is True,
+        str(s4) + r.stderr[-300:],
+    )
+
     # the version every manifest carries (make version), not a literal to forget at a release
     manifest = (HERE / "pyproject.toml").read_text()
     version = re.search(r'^version = "([^"]+)"', manifest, re.M).group(1)  # type: ignore[union-attr]
@@ -200,6 +321,80 @@ print(json.dumps({
     check("package version exposed", r.stdout.strip() == version, r.stdout)
     r = sh(str(decl_bin), "--version")
     check("installed decl reports it", r.stdout.strip() == f"decl {version}", r.stdout)
+    r = sh(str(decl_bin), "mcp", "--version")
+    check(
+        "installed decl mcp reports version",
+        r.stdout.strip() == f"decl-mcp {version}",
+        r.stdout + r.stderr,
+    )
+
+    mcp_session = (
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-03-26"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "model_evaluate", "arguments": {"model_id": "t"}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "policy_register_model",
+                            "arguments": {"model_id": "t", "model_ir_json": "{}"},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "audit_log", "arguments": {}},
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    )
+    r = sh(
+        str(decl_bin), "mcp", "--model", f"t={src}", "--rule-policy", "locked", stdin=mcp_session
+    )
+    mcp_ok = r.returncode == 0
+    if mcp_ok:
+        try:
+            res_lines = [json.loads(line) for line in r.stdout.strip().splitlines()]
+            mcp_ok = (
+                len(res_lines) == 4
+                and res_lines[0]["result"]["protocolVersion"] == "2025-03-26"
+                and res_lines[1]["result"]["structuredContent"]["ok"] is True
+                and res_lines[1]["result"]["structuredContent"]["outputs"]["t"]["b"] == 42
+                and res_lines[2]["result"]["isError"] is True
+                and res_lines[2]["result"]["structuredContent"]["error"]["code"]
+                == "AUTH_RULE_LOCKED"
+                and res_lines[3]["result"]["structuredContent"]["chain_valid"] is True
+                and res_lines[3]["result"]["structuredContent"]["denied_count"] == 1
+            )
+        except Exception:
+            mcp_ok = False
+    check(
+        "installed decl mcp stdio session enforces locked policy and audit chain",
+        mcp_ok,
+        r.stderr + r.stdout,
+    )
 
 print(f"\nTOTAL {passed} ok, {failed} failed")
 sys.exit(1 if failed else 0)

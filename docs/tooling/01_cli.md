@@ -18,6 +18,9 @@ decl validate <file> [--input name=doc.(json|yaml)]... [--expect-errors E1,E2] [
 decl validate <dir>
 decl fmt <file>... [--check]
 decl repl [file.decl] [--input name=doc.(json|yaml)]... [--script session.txt | --script -] [--compact]
+decl mcp [--model [id=]path]... [--transition [id=]path]... [--pin [id=]sha256]...
+         [--rule-policy locked|append-only|mutable] [--allow-rule-weakening]
+         [--inspect-only] [--allow-extension name]... [--advertise-locked-policy-tools]
 ```
 
 ## 1. Conventions
@@ -205,13 +208,16 @@ them three-way), the formatter's canonical-form cases `tests/fmt/`. A
 behavior this document describes that no case or row exercises is a
 gap in the corpus.
 
-## 7. The language server and the REPL
+## 7. The language server, the REPL, and MCP
 
 `decl repl`, the sixth subcommand, is the interactive session over a
 universe — [02. REPL](02_repl.md) — with its own argument syntax (the
 usage line above) and the same core again: its `:check`, `:evaluate`,
 `:validate`, and `:fmt` mean what the subcommands above mean, and its
 scripted sessions (`tests/repl/`) are in the parity harness like every
-other command line. `decl-lsp`, shipped beside `decl` by every
-implementation, is the same core behind the Language Server Protocol;
-it is described in [03. Language server](03_lsp.md).
+other command line. `decl mcp`, documented in [06. AI agents and MCP](06_mcp.md),
+exposes preloaded models, schemas, and transition contracts as MCP JSON-RPC 2.0
+tools and resources over stdio under `AuthorityPolicy` and audit-chain gates.
+`decl-lsp`, shipped beside `decl` by every implementation, is the same core
+behind the Language Server Protocol; it is described in
+[03. Language server](03_lsp.md).

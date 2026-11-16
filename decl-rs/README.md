@@ -32,6 +32,7 @@ decl validate cfg.decl --input deployed=doc.json   # bind a document to an input
 decl validate tests/validation                 # judge a fixture corpus
 decl fmt src/*.decl                            # canonical formatting in place (--check: exit 1 if not canonical)
 decl repl site.decl                            # an interactive session: expressions, bindings, edits, undo
+decl mcp --model cfg=cfg.decl                  # MCP server over stdio (pinned rules, audit chain)
 decl-lsp                                       # language server over stdio
 ```
 
@@ -119,6 +120,13 @@ repository), and each is public:
 | `pipeline` | one module end to end (`run_pipeline`, `evaluate_source`) |
 | `module` | modules and the universe (`load_modules`, `run_universe`) |
 | `package` | manifests, the resolver, the lock file (§8.6–8.7) |
+| `ir` | portable `decl-ir/v1` envelope parser, validator, serializer, and AST bridges |
+| `core_model` | parser-free `CompiledModel`, lossless `CoreValue`, dependency graphs/traces, and structural inspection |
+| `schema` | `Type` / `Expr` builders, `TypeCompiler`, `CompiledSchema`, fast-path validation, and `--features serde` adapters |
+| `json_schema` | Draft 2020-12 `to_json_schema` / `from_json_schema` bridges and `export_hybrid_bundle` |
+| `transition` | `decl-transition/v1` transition contracts, persistent-identity diffing, traces, 3-way merge, and guards/updaters |
+| `mcp` | parser-free `AgentWorkspace`, `AuthorityPolicy`, `compute_model_rule_delta` / `compute_transition_rule_delta`, SHA-256 `AuditRecord` chains, and `McpServerCore` |
+| `core` | parser-free re-export surface gathering `ir`, `core_model`, `schema`, `json_schema`, `transition`, and `mcp` |
 | `fmt` | the canonical formatter (`format`) |
 | `conformance` | the fixture corpus judge (`judge_corpus`) |
 | `session` | the evaluation session behind the REPL and the server (`Session`) |

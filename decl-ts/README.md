@@ -33,6 +33,7 @@ decl validate cfg.decl --input deployed=doc.json   # bind a document to an input
 decl validate tests/validation                 # judge a fixture corpus
 decl fmt src/*.decl                            # canonical formatting in place (--check: exit 1 if not canonical)
 decl repl site.decl                            # an interactive session: expressions, bindings, edits, undo
+decl mcp --model cfg=cfg.decl                  # MCP server over stdio (pinned rules, audit chain)
 decl-lsp                                       # language server over stdio
 ```
 
@@ -79,7 +80,10 @@ exported as well.
 The platform-neutral core is a second entry, `decl-lang/core`, for
 browsers and other non-Node hosts: everything that runs anywhere
 JavaScript runs, over an in-memory host, with the grammar wasm's
-location passed in instead of found on disk.
+location passed in instead of found on disk. Its semantic core subsystems
+(`ir`, `core-model`, `Type`/`TypeCompiler`/`toJsonSchema`, `Transition`,
+`AgentWorkspace`, and `McpServerCore`) also run purely from IR or builder
+descriptors with zero `initParser()` or wasm dependencies.
 
 ```js
 import { initParser, evaluateSource, format } from 'decl-lang/core';
@@ -108,6 +112,12 @@ repository), and each is exported:
 | `pipeline` | one module end to end (`runPipeline`, `evaluateSource`) |
 | `module` | modules and the universe (`loadModules`, `runUniverse`) |
 | `package` | manifests, the resolver, the lock file (§8.6–8.7) |
+| `ir` | portable `decl-ir/v1` envelope parser, validator, serializer, and builder/lowering bridges |
+| `core-model` | parser-free `CompiledModel`, lossless `CoreValue`, static/runtime dependency traces, and structural inspection |
+| `schema` | data-first `Type.*` schemas, `Expr`, `TypeCompiler`, fast-path validation, and Standard Schema v1 |
+| `json-schema` | Draft 2020-12 `toJsonSchema` / `fromJsonSchema` bridges with semantic loss policies and `exportHybridBundle` |
+| `transition` | `decl-transition/v1` state-transition contracts, persistent-identity diffing, incremental checks, traces, 3-way merge, and adapters |
+| `mcp` | parser-free `AgentWorkspace`, `AuthorityPolicy`, `computeRuleDelta`, SHA-256 `AuditRecord` chains, LLM tool projections, and `McpServerCore` |
 | `fmt` | the canonical formatter (`format`) |
 | `conformance` | the fixture corpus judge |
 | `session` | the evaluation session behind the REPL and the server (`Session`) |

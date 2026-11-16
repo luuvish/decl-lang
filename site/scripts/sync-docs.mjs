@@ -78,6 +78,7 @@ const toolingTitles = {
   '03_lsp': 'Language server',
   '04_extension': 'Editor extensions',
   '05_render': 'Renderer',
+  '06_mcp': 'AI agents & MCP',
 };
 // a tooling document whose Status is "planned" describes a tool that does not
 // exist yet; it stays in the repository as a plan and off the site until it ships

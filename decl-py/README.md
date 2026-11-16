@@ -34,6 +34,7 @@ decl validate cfg.decl --input deployed=doc.json --expect-errors E4001
 decl validate tests/validation           # judge a fixture corpus
 decl fmt --check src/*.decl              # canonical formatting
 decl repl site.decl                      # an interactive session: expressions, bindings, edits, undo
+decl mcp --model cfg=cfg.decl            # MCP server over stdio (pinned rules, audit chain)
 decl-lsp                                 # stdio language server for editors
 ```
 
@@ -80,6 +81,13 @@ Every call runs the same implementation as the CLI and returns its
 machine-readable report; `decl.DeclError.diagnostics` carries the
 diagnostics (`file`, `severity`, `code`, `id`, `path`, `message`) when
 an operation fails.
+
+For parser-free runtime integration without `decl.parse` or tree-sitter C
+extensions, `decl.core` re-exports `decl.ir` (`decl-ir/v1`), `decl.core_model`
+(`CompiledModel`, dependency traces), `decl.schema` (`Type`, `TypeCompiler`,
+`CompiledSchema`), `decl.json_schema` (`to_json_schema`, `from_json_schema`),
+`decl.transition` (`Transition`, `CompiledTransition`), and `decl.mcp`
+(`AgentWorkspace`, `McpServerCore`, `compute_rule_delta`, `verify_audit_chain`).
 
 ## A taste of the language
 

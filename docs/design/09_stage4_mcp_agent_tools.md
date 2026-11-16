@@ -517,33 +517,35 @@ a shared corpus under `tests/mcp/` driven across TypeScript, Rust, and Python an
 
 Executed in three gated steps matching Stages 1, 2, and 3:
 
-1. **Step 4A — TypeScript reference (`decl-ts/src/mcp.ts`, `cli.ts`) + `tests/mcp/` corpus**
-   - Implement `AgentWorkspace`, `AuthorityPolicy`, `computeRuleDelta`, `AuditRecord`/`verifyAuditChain`,
+1. **Step 4A — TypeScript reference (`decl-ts/src/mcp.ts`, `cli.ts`) + `tests/mcp/` corpus** *(Completed)*
+   - Implemented `AgentWorkspace`, `AuthorityPolicy`, `computeRuleDelta`, `AuditRecord`/`verifyAuditChain`,
      all 12 tools + §8.1 dotted aliases, `toToolDefinitions`, and `McpServerCore` in
      `decl-ts/src/mcp.ts` (re-exported from [core.ts](../../decl-ts/src/core.ts) and
      [index.ts](../../decl-ts/src/index.ts), zero `parse`/wasm/fs imports), plus `decl mcp` stdio
      host in [cli.ts](../../decl-ts/src/cli.ts).
-   - Author `tests/mcp/` corpus + `decl-ts/tests/mcp_test.ts` (including parser-isolation check,
+   - Authored `tests/mcp/` corpus + `decl-ts/tests/mcp_test.ts` (including parser-isolation check,
      in-memory multi-step generate–validate–explain–impact–repair–transition-check scenario, tamper
      detection, and `decl mcp` stdio spawn).
-   - Gate: `make format && make lint && npm test -w decl-lang`.
-2. **Step 4B — Faithful Rust (`decl-rs`) & Python (`decl-py`) ports + `differential.py` parity gate**
-   - Implement `decl-rs/src/mcp.rs` + `decl mcp` in `decl-rs/src/cli.rs` + `decl-rs/tests/mcp_test.rs`
+   - Verified: `make format && make lint && npm test -w decl-lang`.
+2. **Step 4B — Faithful Rust (`decl-rs`) & Python (`decl-py`) ports + `differential.py` parity gate** *(Completed — commit `abd0c35`)*
+   - Implemented `decl-rs/src/mcp.rs` + `decl mcp` in `decl-rs/src/cli.rs` + `decl-rs/tests/mcp_test.rs`
      + `decl-rs/examples/mcp_corpus.rs` (including `--features serde` typed tool adapters and
      parser-free checks).
-   - Implement `decl-py/src/decl/mcp.py` + `decl mcp` in `decl-py/src/decl/cli.py` +
+   - Implemented `decl-py/src/decl/mcp.py` + `decl mcp` in `decl-py/src/decl/cli.py` +
      `decl-py/tests/mcp_test.py` + `decl-py/scripts/mcp_corpus.py`.
-   - Extend [tests/parity/differential.py](../../tests/parity/differential.py) with `== mcp:` and
-     scripted `== mcp-stdio:` replay and verify `make format && make lint && make site && make verify`
-     exits `0` with `0 different`.
-3. **Step 4C — Packaging smoke tests, workflow examples, tooling docs & Strategy closure**
-   - Extend `decl-ts/scripts/smoke-dist.mjs` and `decl-py/scripts/smoke.py` to verify `decl mcp`
+   - Extended [tests/parity/differential.py](../../tests/parity/differential.py) with `== mcp:` and
+     scripted `== mcp-stdio:` replay and verified `make format && make lint && make site && make verify`
+     exited `0` with `0 different` across all three implementations.
+3. **Step 4C — Packaging smoke tests, workflow examples, tooling docs & Strategy closure** *(Completed)*
+   - Extended `decl-ts/scripts/smoke-dist.mjs` and `decl-py/scripts/smoke.py` to verify `decl mcp`
      CLI stdio sessions and parser-free `decl-lang/core` / `decl.mcp` agent tool workflows.
-   - Author end-to-end agent repair & MCP integration docs (`docs/tooling/06_mcp.md`, updating
-     `docs/README.md`, `tests/README.md`, package READMEs, and Work Packages A–I completion status in
-     [05_semantic_core_strategy.md](05_semantic_core_strategy.md)).
-   - Run full release gates (`cargo test --locked --all-features`, `RUSTDOCFLAGS="-D warnings" cargo doc`,
-     packaging smoke checks, `make format && make lint && make site && make verify`).
+   - Authored end-to-end agent repair & MCP integration docs ([06_mcp.md](../tooling/06_mcp.md)),
+     updated `docs/tooling/01_cli.md`, `docs/README.md`, `site/scripts/sync-docs.mjs`, root &
+     package READMEs, and Work Packages A–I completion status in
+     [05_semantic_core_strategy.md](05_semantic_core_strategy.md).
+   - Verified full release gates (`cargo test --locked --all-features`,
+     `RUSTDOCFLAGS="-D warnings" cargo doc`, packaging smoke checks, `make format && make lint &&
+     make site && make verify`).
 
 ### 5.3 Strategy §8 / §11 Work Package I exit criteria matrix
 
@@ -552,3 +554,11 @@ Executed in three gated steps matching Stages 1, 2, and 3:
 | 1. Exposes `model.describe`, `validate`, `evaluate`, `explain`, `impact`, and `transition.check` through MCP and agent interfaces | All 12 canonical tools (`^[a-zA-Z0-9_-]{1,64}$`) plus §8.1 dotted aliases implemented inside parser-free `McpServerCore` / `AgentWorkspace`, `decl mcp` stdio transport, and `mcp` / `openai` / `anthropic` SDK tool schemas (§1.3, §3.1, §4). |
 | 2. Separate permissions for rules, data, extensions, and secrets; prevents silent rule weakening with audit trail | Four orthogonal `AuthorityPolicy` axes (`rule_policy`, `data_policy`, `extension_policy`, `secret_policy`), SHA-256 contract pinning, structural `computeRuleDelta` (`forbid_rule_weakening: true`), and tamper-evident SHA-256 hash-chained `AuditRecord` log (§2). |
 | 3. Reproducibility and diagnostic quality for generate–validate–repair loops | Canonical JSON & lossless `*_json` handling across >53-bit ints, sorted `AgentDiagnostic`s, `model_explain` filtering out `derived`/`hidden` slots from `editable_inputs`, `model_impact` `$referrers` blast radius, zero wall-clock nondeterminism, and byte-identical 3-language parity gated by `tests/mcp/` + `make verify` (§3.2, §3.3, §5.1). |
+
+### 5.4 Stage 4 completion and Work Package I verification summary
+
+Stage 4 closes Work Package I across TypeScript, Rust, and Python while preserving every normative invariant:
+
+- **Zero new runtime dependencies & parser-free execution**: `decl-ts`, `decl-rs`, and `decl-py` keep their dependency manifests minimal (`{}` / `tree-sitter>=0.25` / existing lockfile), and `AgentWorkspace` + `McpServerCore` import zero parser or filesystem primitives across all three runtimes.
+- **Permission separation & anti-rule-weakening**: Orthogonal `rule_policy`, `data_policy`, `extension_policy`, and `secret_policy` controls, SHA-256 contract pinning, `computeRuleDelta` structural + subsumption checks, and SHA-256 hash-chained `AuditRecord` logs prevent silent rule weakening or host secret leakage across tool calls.
+- **Packaging, docs, and 3-language parity**: [06_mcp.md](../tooling/06_mcp.md), package READMEs, `smoke-dist.mjs`, `smoke.py`, and `tests/parity/differential.py` (`== mcp:` + `== mcp-stdio:`) verify byte-identical tools, diagnostics, diffs, and stdio JSON-RPC 2.0 sessions with `0 different` under `make verify`.
