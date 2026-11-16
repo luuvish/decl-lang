@@ -906,13 +906,17 @@ fn enc_diag_decl(decl: &IrDecl) -> String {
         })
         .collect();
     let tpl: Vec<String> = template.iter().map(enc_template_part).collect();
+    let exported_part = if decl.exported {
+        ",\"exported\":true"
+    } else {
+        ""
+    };
     format!(
-        "{{\"d\":\"diagnostic\",\"name\":{},\"params\":[{}],\"severity\":{},\"template\":[{}],\"exported\":{}}}",
+        "{{\"d\":\"diagnostic\",\"name\":{},\"params\":[{}],\"severity\":{},\"template\":[{}]{exported_part}}}",
         json_str(name),
         ps.join(","),
         json_str(severity.as_str()),
-        tpl.join(","),
-        if decl.exported { "true" } else { "false" }
+        tpl.join(",")
     )
 }
 

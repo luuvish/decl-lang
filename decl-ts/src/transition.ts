@@ -535,7 +535,7 @@ function encType(ty: IrType): string {
       const p = [`"k":"array"`, `"elem":${encType(ty.elem)}`];
       if (ty.lo) p.push(`"lo":${encBound(ty.lo)}`);
       if (ty.hi) p.push(`"hi":${encBound(ty.hi)}`);
-      if (ty.excl !== undefined) p.push(`"excl":${ty.excl ? 'true' : 'false'}`);
+      if (ty.excl) p.push(`"excl":true`);
       return `{${p.join(',')}}`;
     }
     case 'union':
@@ -549,7 +549,7 @@ function encType(ty: IrType): string {
         `"name":${JSON.stringify(ty.name)}`,
         `"args":[${ty.args.map(encType).join(',')}]`,
       ];
-      if (ty.preds) p.push(`"preds":[${ty.preds.map(encExpr).join(',')}]`);
+      if (ty.preds?.length) p.push(`"preds":[${ty.preds.map(encExpr).join(',')}]`);
       if (ty.ext) p.push(`"ext":${encType(ty.ext)}`);
       return `{${p.join(',')}}`;
     }
@@ -590,7 +590,7 @@ function encExpr(ex: IrExpr): string {
       return `{"e":"call","fn":${encExpr(ex.fn)},"args":[${ex.args.map(encExpr).join(',')}]}`;
     case 'member': {
       const p = [`"e":"member"`, `"x":${encExpr(ex.x)}`, `"name":${JSON.stringify(ex.name)}`];
-      if (ex.safe !== undefined) p.push(`"safe":${ex.safe ? 'true' : 'false'}`);
+      if (ex.safe) p.push(`"safe":true`);
       return `{${p.join(',')}}`;
     }
     case 'index':
@@ -616,7 +616,7 @@ function encDiagDecl(decl: IrDecl): string {
     `"severity":${JSON.stringify(decl.severity)}`,
     `"template":[${decl.template.map(encTemplatePart).join(',')}]`,
   ];
-  if (decl.exported !== undefined) parts.push(`"exported":${decl.exported ? 'true' : 'false'}`);
+  if (decl.exported) parts.push(`"exported":true`);
   return `{${parts.join(',')}}`;
 }
 

@@ -48,6 +48,7 @@ RUST_API = ROOT / "target/release/examples/api_corpus"
 RUST_IR = ROOT / "target/release/examples/ir_corpus"
 RUST_SCHEMA = ROOT / "target/release/examples/schema_corpus"
 RUST_TRANSITION = ROOT / "target/release/examples/transition_corpus"
+RUST_MCP = ROOT / "target/release/examples/mcp_corpus"
 PYTHON = os.environ.get("DECL_PYTHON") or sys.executable
 
 only = None
@@ -59,6 +60,7 @@ API_DRIVERS: dict[str, list[str]] = {}
 IR_DRIVERS: dict[str, list[str]] = {}
 SCHEMA_DRIVERS: dict[str, list[str]] = {}
 TRANSITION_DRIVERS: dict[str, list[str]] = {}
+MCP_DRIVERS: dict[str, list[str]] = {}
 if only in (None, "rust"):
     RUNTIMES["rust"] = [str(RUST_BIN)]
     LSP_SERVERS["rust"] = [str(ROOT / "target/release/decl-lsp")]
@@ -66,6 +68,7 @@ if only in (None, "rust"):
     IR_DRIVERS["rust"] = [str(RUST_IR)]
     SCHEMA_DRIVERS["rust"] = [str(RUST_SCHEMA)]
     TRANSITION_DRIVERS["rust"] = [str(RUST_TRANSITION)]
+    MCP_DRIVERS["rust"] = [str(RUST_MCP)]
 if only in (None, "python"):
     RUNTIMES["python"] = [PYTHON, "-m", "decl"]
     LSP_SERVERS["python"] = [PYTHON, "-m", "decl.lsp"]
@@ -73,6 +76,7 @@ if only in (None, "python"):
     IR_DRIVERS["python"] = [PYTHON, str(ROOT / "decl-py/scripts/ir_corpus.py")]
     SCHEMA_DRIVERS["python"] = [PYTHON, str(ROOT / "decl-py/scripts/schema_corpus.py")]
     TRANSITION_DRIVERS["python"] = [PYTHON, str(ROOT / "decl-py/scripts/transition_corpus.py")]
+    MCP_DRIVERS["python"] = [PYTHON, str(ROOT / "decl-py/scripts/mcp_corpus.py")]
 if not RUNTIMES:
     sys.exit(f"unknown runtime {only!r} (rust | python)")
 
@@ -90,6 +94,8 @@ if "rust" in RUNTIMES and not RUST_SCHEMA.exists():
     missing.append("target/release/examples/schema_corpus (run `cargo build --release --examples`)")
 if "rust" in RUNTIMES and not RUST_TRANSITION.exists():
     missing.append("target/release/examples/transition_corpus (run `cargo build --release --examples`)")
+if "rust" in RUNTIMES and not RUST_MCP.exists():
+    missing.append("target/release/examples/mcp_corpus (run `cargo build --release --examples`)")
 if "python" in RUNTIMES:
     probe = subprocess.run([PYTHON, "-c", "import decl"], capture_output=True, text=True, cwd=str(ROOT))
     if probe.returncode:
@@ -621,6 +627,64 @@ for i, want in enumerate(transition_expected):
         verdicts[n] = ref_ok and same_json(nat_v, want)
         detail[n] = ("the reference differs from the expected answer — " if not ref_ok else "") + f"expected={canonical(want)[:160]} | ref={canonical(ref_v)[:160]} | {n}={canonical(nat_v)[:160]}"
     row(f"transition: {want['name']}", verdicts, detail)
+
+# ---------------------------------------------------------------- mcp
+# Stage 4 AI agent workspace / MCP server tools / policy gates / audit chain (tests/mcp)
+mcp_expected = json.loads((ROOT / "tests/mcp/expected.json").read_text(encoding="utf-8"))
+print(f"== mcp: {len(mcp_expected)} cases of tests/mcp through the three MCP engines, against tests/mcp/expected.json")
+mcp_ref = api_answers(["node", str(ROOT / "decl-ts/scripts/mcp-corpus.ts")])
+mcp_nat = {n: api_answers(cmd) for n, cmd in MCP_DRIVERS.items()}
+for i, want in enumerate(mcp_expected):
+    ref_v = mcp_ref[i] if i < len(mcp_ref) else None
+    ref_ok = same_json(ref_v, want)
+    verdicts, detail = {}, {}
+    for n in names:
+        nat_v = mcp_nat[n][i] if i < len(mcp_nat[n]) else None
+        verdicts[n] = ref_ok and same_json(nat_v, want)
+        detail[n] = ("the reference differs from the expected answer — " if not ref_ok else "") + f"expected={canonical(want)[:160]} | ref={canonical(ref_v)[:160]} | {n}={canonical(nat_v)[:160]}"
+    row(f"mcp: {want['name']}", verdicts, detail)
+
+# ---------------------------------------------------------------- mcp-stdio
+mcp_sessions = sorted((ROOT / "tests/mcp/sessions").glob("*.json"))
+print(f"== mcp-stdio: `decl mcp` flags and {len(mcp_sessions)} scripted sessions over the three CLIs")
+for label, args in (
+    ("decl mcp --version", ["mcp", "--version"]),
+    ("decl mcp --help", ["mcp", "--help"]),
+    ("decl mcp --unknown-flag", ["mcp", "--unknown-flag"]),
+    (
+        "decl mcp --pin mismatch",
+        ["mcp", "--model", "fabric=tests/mcp/fabric.ir.json", "--pin", "fabric=" + "0" * 64],
+    ),
+):
+    ref = outcome(REF, args)
+    verdicts, detail = {}, {}
+    for n, cmd in RUNTIMES.items():
+        nat = outcome(cmd, args)
+        if label == "decl mcp --version":
+            ok = ref == nat and ref[0] == 0 and ref[1].startswith("decl-mcp ")
+        elif label == "decl mcp --help":
+            ok = ref == nat and ref[0] == 0
+        elif label == "decl mcp --unknown-flag":
+            ok = ref == nat and ref[0] == 2
+        else:
+            ok = ref == nat and ref[0] == 1 and "AUTH_HASH_MISMATCH" in ref[2]
+        verdicts[n] = ok
+        detail[n] = f"ref {describe(ref)} | {n} {describe(nat)}"
+    row(label, verdicts, detail)
+
+for session_path in mcp_sessions:
+    spec = json.loads(session_path.read_text(encoding="utf-8"))
+    stdin_text = "\n".join(spec["stdin_lines"]) + "\n"
+    ref = outcome(REF, spec["args"], stdin=stdin_text)
+    verdicts, detail = {}, {}
+    ref_lines = [] if ref[1] == "" else ref[1].rstrip("\n").split("\n")
+    ref_ok = ref[0] == spec["expected_exit"] and ref_lines == spec["expected_stdout_lines"]
+    for n, cmd in RUNTIMES.items():
+        nat = outcome(cmd, spec["args"], stdin=stdin_text)
+        nat_lines = [] if nat[1] == "" else nat[1].rstrip("\n").split("\n")
+        verdicts[n] = ref_ok and ref == nat and nat_lines == spec["expected_stdout_lines"]
+        detail[n] = f"ref {describe(ref)} | {n} {describe(nat)}"
+    row(f"mcp-stdio {spec['name']}", verdicts, detail)
 
 # ---------------------------------------------------------------- lsp
 print("== decl-lsp --version: the same line from the three servers (exit, stdout, stderr)")

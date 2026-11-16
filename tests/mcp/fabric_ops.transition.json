@@ -1,0 +1,1395 @@
+{
+  "transition_ir_version": "1.0",
+  "name": "fabric_ops",
+  "state_model": {
+    "ir_version": "1.0",
+    "entry": "main",
+    "modules": [
+      {
+        "id": "main",
+        "declarations": [
+          {
+            "d": "type",
+            "name": "Switch",
+            "type": {
+              "k": "record",
+              "members": [
+                {
+                  "m": "required",
+                  "name": "id",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "capacity_gbps",
+                  "type": {
+                    "k": "range",
+                    "lo": {
+                      "k": "int",
+                      "v": "1"
+                    },
+                    "hi": {
+                      "k": "int",
+                      "v": "10000"
+                    },
+                    "excl": false
+                  }
+                },
+                {
+                  "m": "defaulted",
+                  "name": "maintenance",
+                  "type": {
+                    "k": "prim",
+                    "name": "bool"
+                  },
+                  "expr": {
+                    "e": "lit",
+                    "value": {
+                      "k": "bool",
+                      "v": false
+                    }
+                  }
+                },
+                {
+                  "m": "derived",
+                  "name": "total_allocated",
+                  "type": {
+                    "k": "prim",
+                    "name": "int"
+                  },
+                  "expr": {
+                    "e": "call",
+                    "fn": {
+                      "e": "member",
+                      "x": {
+                        "e": "member",
+                        "x": {
+                          "e": "name",
+                          "name": "std"
+                        },
+                        "name": "array"
+                      },
+                      "name": "sum"
+                    },
+                    "args": [
+                      {
+                        "e": "comp",
+                        "head": {
+                          "e": "member",
+                          "x": {
+                            "e": "name",
+                            "name": "srv"
+                          },
+                          "name": "bandwidth_gbps"
+                        },
+                        "clauses": [
+                          {
+                            "v": "srv",
+                            "iter": {
+                              "e": "referrers",
+                              "type": "Server",
+                              "member": "uplink"
+                            },
+                            "filters": []
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "m": "hidden",
+                  "name": "internal_tag",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  },
+                  "expr": {
+                    "e": "template",
+                    "parts": [
+                      {
+                        "k": "text",
+                        "v": "sw:"
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "id"
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "m": "hidden",
+                  "name": "effective_limit",
+                  "type": {
+                    "k": "prim",
+                    "name": "int"
+                  },
+                  "expr": {
+                    "e": "name",
+                    "name": "capacity_gbps"
+                  }
+                },
+                {
+                  "m": "assert",
+                  "name": "overbooked",
+                  "cond": {
+                    "e": "bin",
+                    "op": "<=",
+                    "l": {
+                      "e": "name",
+                      "name": "total_allocated"
+                    },
+                    "r": {
+                      "e": "name",
+                      "name": "effective_limit"
+                    }
+                  },
+                  "tail": {
+                    "t": "inline",
+                    "severity": "error",
+                    "template": [
+                      {
+                        "k": "text",
+                        "v": "switch "
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "id"
+                        }
+                      },
+                      {
+                        "k": "text",
+                        "v": " allocated "
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "total_allocated"
+                        }
+                      },
+                      {
+                        "k": "text",
+                        "v": " exceeds capacity "
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "capacity_gbps"
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "m": "assert",
+                  "name": "high_utilization",
+                  "cond": {
+                    "e": "bin",
+                    "op": "<=",
+                    "l": {
+                      "e": "bin",
+                      "op": "*",
+                      "l": {
+                        "e": "name",
+                        "name": "total_allocated"
+                      },
+                      "r": {
+                        "e": "lit",
+                        "value": {
+                          "k": "int",
+                          "v": "10"
+                        }
+                      }
+                    },
+                    "r": {
+                      "e": "bin",
+                      "op": "*",
+                      "l": {
+                        "e": "name",
+                        "name": "capacity_gbps"
+                      },
+                      "r": {
+                        "e": "lit",
+                        "value": {
+                          "k": "int",
+                          "v": "8"
+                        }
+                      }
+                    }
+                  },
+                  "tail": {
+                    "t": "inline",
+                    "severity": "warn",
+                    "template": [
+                      {
+                        "k": "text",
+                        "v": "switch "
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "id"
+                        }
+                      },
+                      {
+                        "k": "text",
+                        "v": " utilization "
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "total_allocated"
+                        }
+                      },
+                      {
+                        "k": "text",
+                        "v": "/"
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "capacity_gbps"
+                        }
+                      },
+                      {
+                        "k": "text",
+                        "v": " exceeds 80%"
+                      }
+                    ]
+                  }
+                }
+              ],
+              "open": false
+            },
+            "exported": true
+          },
+          {
+            "d": "type",
+            "name": "Server",
+            "type": {
+              "k": "record",
+              "members": [
+                {
+                  "m": "required",
+                  "name": "id",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "uplink",
+                  "type": {
+                    "k": "named",
+                    "name": "ref",
+                    "args": [
+                      {
+                        "k": "named",
+                        "name": "Switch",
+                        "args": []
+                      }
+                    ]
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "bandwidth_gbps",
+                  "type": {
+                    "k": "range",
+                    "lo": {
+                      "k": "int",
+                      "v": "1"
+                    },
+                    "hi": {
+                      "k": "int",
+                      "v": "4000"
+                    },
+                    "excl": false
+                  }
+                },
+                {
+                  "m": "defaulted",
+                  "name": "admin_token",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  },
+                  "expr": {
+                    "e": "lit",
+                    "value": {
+                      "k": "string",
+                      "v": ""
+                    }
+                  }
+                },
+                {
+                  "m": "defaulted",
+                  "name": "req_id",
+                  "type": {
+                    "k": "prim",
+                    "name": "int"
+                  },
+                  "expr": {
+                    "e": "lit",
+                    "value": {
+                      "k": "int",
+                      "v": "0"
+                    }
+                  }
+                }
+              ],
+              "open": false
+            },
+            "exported": true
+          },
+          {
+            "d": "type",
+            "name": "Fabric",
+            "type": {
+              "k": "record",
+              "members": [
+                {
+                  "m": "required",
+                  "name": "switches",
+                  "type": {
+                    "k": "array",
+                    "elem": {
+                      "k": "named",
+                      "name": "Switch",
+                      "args": []
+                    }
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "servers",
+                  "type": {
+                    "k": "array",
+                    "elem": {
+                      "k": "named",
+                      "name": "Server",
+                      "args": []
+                    }
+                  }
+                }
+              ],
+              "open": false
+            },
+            "exported": true
+          },
+          {
+            "d": "type",
+            "name": "ReassignUplinkEvent",
+            "type": {
+              "k": "record",
+              "members": [
+                {
+                  "m": "required",
+                  "name": "type",
+                  "type": {
+                    "k": "lit",
+                    "value": {
+                      "k": "string",
+                      "v": "reassign_uplink"
+                    }
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "server_id",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "new_uplink",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  }
+                }
+              ],
+              "open": false
+            },
+            "exported": true
+          },
+          {
+            "d": "type",
+            "name": "ScaleSwitchEvent",
+            "type": {
+              "k": "record",
+              "members": [
+                {
+                  "m": "required",
+                  "name": "type",
+                  "type": {
+                    "k": "lit",
+                    "value": {
+                      "k": "string",
+                      "v": "scale_switch"
+                    }
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "switch_id",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "capacity_gbps",
+                  "type": {
+                    "k": "prim",
+                    "name": "int"
+                  }
+                }
+              ],
+              "open": false
+            },
+            "exported": true
+          },
+          {
+            "d": "type",
+            "name": "FabricEvent",
+            "type": {
+              "k": "union",
+              "arms": [
+                {
+                  "k": "named",
+                  "name": "ReassignUplinkEvent",
+                  "args": []
+                },
+                {
+                  "k": "named",
+                  "name": "ScaleSwitchEvent",
+                  "args": []
+                }
+              ]
+            },
+            "exported": true
+          },
+          {
+            "d": "input",
+            "name": "state",
+            "type": {
+              "k": "named",
+              "name": "Fabric",
+              "args": []
+            },
+            "exported": true
+          }
+        ]
+      }
+    ],
+    "extensions": []
+  },
+  "state_type": "Fabric",
+  "event_model": {
+    "ir_version": "1.0",
+    "entry": "event",
+    "modules": [
+      {
+        "id": "event",
+        "declarations": [
+          {
+            "d": "type",
+            "name": "Switch",
+            "type": {
+              "k": "record",
+              "members": [
+                {
+                  "m": "required",
+                  "name": "id",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "capacity_gbps",
+                  "type": {
+                    "k": "range",
+                    "lo": {
+                      "k": "int",
+                      "v": "1"
+                    },
+                    "hi": {
+                      "k": "int",
+                      "v": "10000"
+                    },
+                    "excl": false
+                  }
+                },
+                {
+                  "m": "defaulted",
+                  "name": "maintenance",
+                  "type": {
+                    "k": "prim",
+                    "name": "bool"
+                  },
+                  "expr": {
+                    "e": "lit",
+                    "value": {
+                      "k": "bool",
+                      "v": false
+                    }
+                  }
+                },
+                {
+                  "m": "derived",
+                  "name": "total_allocated",
+                  "type": {
+                    "k": "prim",
+                    "name": "int"
+                  },
+                  "expr": {
+                    "e": "call",
+                    "fn": {
+                      "e": "member",
+                      "x": {
+                        "e": "member",
+                        "x": {
+                          "e": "name",
+                          "name": "std"
+                        },
+                        "name": "array"
+                      },
+                      "name": "sum"
+                    },
+                    "args": [
+                      {
+                        "e": "comp",
+                        "head": {
+                          "e": "member",
+                          "x": {
+                            "e": "name",
+                            "name": "srv"
+                          },
+                          "name": "bandwidth_gbps"
+                        },
+                        "clauses": [
+                          {
+                            "v": "srv",
+                            "iter": {
+                              "e": "referrers",
+                              "type": "Server",
+                              "member": "uplink"
+                            },
+                            "filters": []
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "m": "hidden",
+                  "name": "internal_tag",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  },
+                  "expr": {
+                    "e": "template",
+                    "parts": [
+                      {
+                        "k": "text",
+                        "v": "sw:"
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "id"
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "m": "hidden",
+                  "name": "effective_limit",
+                  "type": {
+                    "k": "prim",
+                    "name": "int"
+                  },
+                  "expr": {
+                    "e": "name",
+                    "name": "capacity_gbps"
+                  }
+                },
+                {
+                  "m": "assert",
+                  "name": "overbooked",
+                  "cond": {
+                    "e": "bin",
+                    "op": "<=",
+                    "l": {
+                      "e": "name",
+                      "name": "total_allocated"
+                    },
+                    "r": {
+                      "e": "name",
+                      "name": "effective_limit"
+                    }
+                  },
+                  "tail": {
+                    "t": "inline",
+                    "severity": "error",
+                    "template": [
+                      {
+                        "k": "text",
+                        "v": "switch "
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "id"
+                        }
+                      },
+                      {
+                        "k": "text",
+                        "v": " allocated "
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "total_allocated"
+                        }
+                      },
+                      {
+                        "k": "text",
+                        "v": " exceeds capacity "
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "capacity_gbps"
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "m": "assert",
+                  "name": "high_utilization",
+                  "cond": {
+                    "e": "bin",
+                    "op": "<=",
+                    "l": {
+                      "e": "bin",
+                      "op": "*",
+                      "l": {
+                        "e": "name",
+                        "name": "total_allocated"
+                      },
+                      "r": {
+                        "e": "lit",
+                        "value": {
+                          "k": "int",
+                          "v": "10"
+                        }
+                      }
+                    },
+                    "r": {
+                      "e": "bin",
+                      "op": "*",
+                      "l": {
+                        "e": "name",
+                        "name": "capacity_gbps"
+                      },
+                      "r": {
+                        "e": "lit",
+                        "value": {
+                          "k": "int",
+                          "v": "8"
+                        }
+                      }
+                    }
+                  },
+                  "tail": {
+                    "t": "inline",
+                    "severity": "warn",
+                    "template": [
+                      {
+                        "k": "text",
+                        "v": "switch "
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "id"
+                        }
+                      },
+                      {
+                        "k": "text",
+                        "v": " utilization "
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "total_allocated"
+                        }
+                      },
+                      {
+                        "k": "text",
+                        "v": "/"
+                      },
+                      {
+                        "k": "expr",
+                        "expr": {
+                          "e": "name",
+                          "name": "capacity_gbps"
+                        }
+                      },
+                      {
+                        "k": "text",
+                        "v": " exceeds 80%"
+                      }
+                    ]
+                  }
+                }
+              ],
+              "open": false
+            },
+            "exported": true
+          },
+          {
+            "d": "type",
+            "name": "Server",
+            "type": {
+              "k": "record",
+              "members": [
+                {
+                  "m": "required",
+                  "name": "id",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "uplink",
+                  "type": {
+                    "k": "named",
+                    "name": "ref",
+                    "args": [
+                      {
+                        "k": "named",
+                        "name": "Switch",
+                        "args": []
+                      }
+                    ]
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "bandwidth_gbps",
+                  "type": {
+                    "k": "range",
+                    "lo": {
+                      "k": "int",
+                      "v": "1"
+                    },
+                    "hi": {
+                      "k": "int",
+                      "v": "4000"
+                    },
+                    "excl": false
+                  }
+                },
+                {
+                  "m": "defaulted",
+                  "name": "admin_token",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  },
+                  "expr": {
+                    "e": "lit",
+                    "value": {
+                      "k": "string",
+                      "v": ""
+                    }
+                  }
+                },
+                {
+                  "m": "defaulted",
+                  "name": "req_id",
+                  "type": {
+                    "k": "prim",
+                    "name": "int"
+                  },
+                  "expr": {
+                    "e": "lit",
+                    "value": {
+                      "k": "int",
+                      "v": "0"
+                    }
+                  }
+                }
+              ],
+              "open": false
+            },
+            "exported": true
+          },
+          {
+            "d": "type",
+            "name": "Fabric",
+            "type": {
+              "k": "record",
+              "members": [
+                {
+                  "m": "required",
+                  "name": "switches",
+                  "type": {
+                    "k": "array",
+                    "elem": {
+                      "k": "named",
+                      "name": "Switch",
+                      "args": []
+                    }
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "servers",
+                  "type": {
+                    "k": "array",
+                    "elem": {
+                      "k": "named",
+                      "name": "Server",
+                      "args": []
+                    }
+                  }
+                }
+              ],
+              "open": false
+            },
+            "exported": true
+          },
+          {
+            "d": "type",
+            "name": "ReassignUplinkEvent",
+            "type": {
+              "k": "record",
+              "members": [
+                {
+                  "m": "required",
+                  "name": "type",
+                  "type": {
+                    "k": "lit",
+                    "value": {
+                      "k": "string",
+                      "v": "reassign_uplink"
+                    }
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "server_id",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "new_uplink",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  }
+                }
+              ],
+              "open": false
+            },
+            "exported": true
+          },
+          {
+            "d": "type",
+            "name": "ScaleSwitchEvent",
+            "type": {
+              "k": "record",
+              "members": [
+                {
+                  "m": "required",
+                  "name": "type",
+                  "type": {
+                    "k": "lit",
+                    "value": {
+                      "k": "string",
+                      "v": "scale_switch"
+                    }
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "switch_id",
+                  "type": {
+                    "k": "prim",
+                    "name": "string"
+                  }
+                },
+                {
+                  "m": "required",
+                  "name": "capacity_gbps",
+                  "type": {
+                    "k": "prim",
+                    "name": "int"
+                  }
+                }
+              ],
+              "open": false
+            },
+            "exported": true
+          },
+          {
+            "d": "type",
+            "name": "FabricEvent",
+            "type": {
+              "k": "union",
+              "arms": [
+                {
+                  "k": "named",
+                  "name": "ReassignUplinkEvent",
+                  "args": []
+                },
+                {
+                  "k": "named",
+                  "name": "ScaleSwitchEvent",
+                  "args": []
+                }
+              ]
+            },
+            "exported": true
+          },
+          {
+            "d": "input",
+            "name": "__value",
+            "type": {
+              "k": "named",
+              "name": "FabricEvent",
+              "args": []
+            },
+            "exported": true
+          }
+        ]
+      }
+    ],
+    "extensions": []
+  },
+  "identities": [
+    {
+      "type": "Switch",
+      "key": [
+        "id"
+      ],
+      "scope": "universe"
+    },
+    {
+      "type": "Server",
+      "key": [
+        "id"
+      ],
+      "scope": "universe"
+    }
+  ],
+  "entity_invariants": [
+    {
+      "kind": "immutable",
+      "name": "stable_switch_id",
+      "type": "Switch",
+      "fields": [
+        "id"
+      ]
+    },
+    {
+      "kind": "immutable",
+      "name": "stable_server_id",
+      "type": "Server",
+      "fields": [
+        "id"
+      ]
+    }
+  ],
+  "state_invariants": [],
+  "transitions": [
+    {
+      "name": "reassign_uplink",
+      "kind": "relation",
+      "tag_field": "type",
+      "tag_value": {
+        "k": "string",
+        "v": "reassign_uplink"
+      },
+      "event_type": {
+        "k": "named",
+        "name": "ReassignUplinkEvent",
+        "args": []
+      },
+      "preconditions": [
+        {
+          "m": "assert",
+          "name": "server_exists",
+          "cond": {
+            "e": "bin",
+            "op": "in",
+            "l": {
+              "e": "member",
+              "x": {
+                "e": "name",
+                "name": "event"
+              },
+              "name": "server_id"
+            },
+            "r": {
+              "e": "member",
+              "x": {
+                "e": "name",
+                "name": "before_entities"
+              },
+              "name": "Server"
+            }
+          }
+        }
+      ],
+      "frame": {
+        "default": "preserve_unmentioned",
+        "mutable_entities": [
+          {
+            "type": "Server",
+            "keys_expr": {
+              "e": "arr",
+              "items": [
+                {
+                  "spread": false,
+                  "expr": {
+                    "e": "member",
+                    "x": {
+                      "e": "name",
+                      "name": "event"
+                    },
+                    "name": "server_id"
+                  }
+                }
+              ]
+            },
+            "fields": [
+              "uplink"
+            ]
+          },
+          {
+            "type": "Switch",
+            "fields": [
+              "total_allocated"
+            ]
+          }
+        ],
+        "forbid_add": [
+          "Switch",
+          "Server"
+        ],
+        "forbid_remove": [
+          "Switch",
+          "Server"
+        ]
+      },
+      "postconditions": [
+        {
+          "m": "assert",
+          "name": "switch_count_conserved",
+          "cond": {
+            "e": "bin",
+            "op": "==",
+            "l": {
+              "e": "call",
+              "fn": {
+                "e": "member",
+                "x": {
+                  "e": "member",
+                  "x": {
+                    "e": "name",
+                    "name": "std"
+                  },
+                  "name": "array"
+                },
+                "name": "count"
+              },
+              "args": [
+                {
+                  "e": "member",
+                  "x": {
+                    "e": "name",
+                    "name": "after"
+                  },
+                  "name": "switches"
+                }
+              ]
+            },
+            "r": {
+              "e": "call",
+              "fn": {
+                "e": "member",
+                "x": {
+                  "e": "member",
+                  "x": {
+                    "e": "name",
+                    "name": "std"
+                  },
+                  "name": "array"
+                },
+                "name": "count"
+              },
+              "args": [
+                {
+                  "e": "member",
+                  "x": {
+                    "e": "name",
+                    "name": "before"
+                  },
+                  "name": "switches"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "m": "assert",
+          "name": "server_count_conserved",
+          "cond": {
+            "e": "bin",
+            "op": "==",
+            "l": {
+              "e": "call",
+              "fn": {
+                "e": "member",
+                "x": {
+                  "e": "member",
+                  "x": {
+                    "e": "name",
+                    "name": "std"
+                  },
+                  "name": "array"
+                },
+                "name": "count"
+              },
+              "args": [
+                {
+                  "e": "member",
+                  "x": {
+                    "e": "name",
+                    "name": "after"
+                  },
+                  "name": "servers"
+                }
+              ]
+            },
+            "r": {
+              "e": "call",
+              "fn": {
+                "e": "member",
+                "x": {
+                  "e": "member",
+                  "x": {
+                    "e": "name",
+                    "name": "std"
+                  },
+                  "name": "array"
+                },
+                "name": "count"
+              },
+              "args": [
+                {
+                  "e": "member",
+                  "x": {
+                    "e": "name",
+                    "name": "before"
+                  },
+                  "name": "servers"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "scale_switch",
+      "kind": "function",
+      "tag_field": "type",
+      "tag_value": {
+        "k": "string",
+        "v": "scale_switch"
+      },
+      "event_type": {
+        "k": "named",
+        "name": "ScaleSwitchEvent",
+        "args": []
+      },
+      "preconditions": [
+        {
+          "m": "assert",
+          "name": "switch_exists",
+          "cond": {
+            "e": "bin",
+            "op": "in",
+            "l": {
+              "e": "member",
+              "x": {
+                "e": "name",
+                "name": "event"
+              },
+              "name": "switch_id"
+            },
+            "r": {
+              "e": "member",
+              "x": {
+                "e": "name",
+                "name": "before_entities"
+              },
+              "name": "Switch"
+            }
+          }
+        },
+        {
+          "m": "assert",
+          "name": "positive_capacity",
+          "cond": {
+            "e": "bin",
+            "op": ">=",
+            "l": {
+              "e": "member",
+              "x": {
+                "e": "name",
+                "name": "event"
+              },
+              "name": "capacity_gbps"
+            },
+            "r": {
+              "e": "lit",
+              "value": {
+                "k": "int",
+                "v": "1"
+              }
+            }
+          }
+        }
+      ],
+      "compute": {
+        "e": "with",
+        "base": {
+          "e": "name",
+          "name": "before"
+        },
+        "patch": {
+          "e": "obj",
+          "entries": [
+            {
+              "kind": "kv",
+              "key": "switches",
+              "val": {
+                "e": "comp",
+                "head": {
+                  "e": "if",
+                  "c": {
+                    "e": "bin",
+                    "op": "==",
+                    "l": {
+                      "e": "member",
+                      "x": {
+                        "e": "name",
+                        "name": "sw"
+                      },
+                      "name": "id"
+                    },
+                    "r": {
+                      "e": "member",
+                      "x": {
+                        "e": "name",
+                        "name": "event"
+                      },
+                      "name": "switch_id"
+                    }
+                  },
+                  "t": {
+                    "e": "with",
+                    "base": {
+                      "e": "name",
+                      "name": "sw"
+                    },
+                    "patch": {
+                      "e": "obj",
+                      "entries": [
+                        {
+                          "kind": "kv",
+                          "key": "capacity_gbps",
+                          "val": {
+                            "e": "member",
+                            "x": {
+                              "e": "name",
+                              "name": "event"
+                            },
+                            "name": "capacity_gbps"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "f": {
+                    "e": "name",
+                    "name": "sw"
+                  }
+                },
+                "clauses": [
+                  {
+                    "v": "sw",
+                    "iter": {
+                      "e": "member",
+                      "x": {
+                        "e": "name",
+                        "name": "before"
+                      },
+                      "name": "switches"
+                    },
+                    "filters": []
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "postconditions": []
+    }
+  ],
+  "diagnostics": [],
+  "extensions": []
+}

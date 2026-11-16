@@ -528,6 +528,8 @@ def _main(argv: list[str] | None = None) -> int:
         from .repl import run_repl
 
         return run_repl(args)
+    if cmd == "mcp":
+        return run_mcp(args)
     flags: dict[str, Any] = {}
     input_flags: list[Any] = []  # --input name=doc.json, repeatable
     output_flags: list[Any] = []  # --output name[=file|dir|-], repeatable
@@ -680,3 +682,236 @@ def _main(argv: list[str] | None = None) -> int:
             return 0
         return 1 if err_codes else 0
     return usage()
+
+
+def _parse_named_path_spec(raw: str, suffix_pattern: str) -> dict[str, str] | None:
+    eq = raw.find("=")
+    if eq == 0:
+        return None
+    if eq > 0:
+        spec_id = raw[:eq].strip()
+        spec_path = raw[eq + 1 :]
+        if not spec_id or not spec_path:
+            return None
+        return {"id": spec_id, "path": spec_path}
+    stem = re.sub(suffix_pattern, "", os.path.basename(raw), flags=re.IGNORECASE)
+    if not stem:
+        return None
+    return {"id": stem, "path": raw}
+
+
+def mcp_usage() -> int:
+    print(
+        "usage:\n"
+        "  decl mcp --version\n"
+        "  decl mcp --help\n"
+        "  decl mcp [--model [id=]path]... [--transition [id=]path]... [--pin [id=]sha256]...\n"
+        "           [--rule-policy locked|append-only|mutable] [--allow-rule-weakening]\n"
+        "           [--inspect-only] [--allow-extension name]... [--advertise-locked-policy-tools]"
+    )
+    return 0
+
+
+def run_mcp(mcp_args: list[str]) -> int:
+    from .api import __version__
+    from .ir import universe_to_ir
+    from .mcp import AgentWorkspace, McpServerCore
+
+    if "--version" in mcp_args:
+        print(f"decl-mcp {__version__}")
+        return 0
+    if "--help" in mcp_args or "-h" in mcp_args:
+        return mcp_usage()
+
+    model_specs: list[dict[str, str]] = []
+    transition_specs: list[dict[str, str]] = []
+    named_pins: dict[str, str] = {}
+    bare_pins: list[str] = []
+    seen_ids: set[str] = set()
+    rule_policy = "locked"
+    forbid_rule_weakening = True
+    data_policy = "validate_and_evaluate"
+    advertise_locked_policy_tools = True
+    allowed_extensions: list[str] = []
+
+    i = 0
+    while i < len(mcp_args):
+        a = mcp_args[i]
+        if a == "--model":
+            i += 1
+            val = mcp_args[i] if i < len(mcp_args) else ""
+            if not val:
+                print("decl mcp: --model requires [id=]path", file=sys.stderr)
+                return 2
+            spec = _parse_named_path_spec(val, r"\.(ir\.json|schema\.json|decl|json)$")
+            if spec is None:
+                print(f"decl mcp: invalid --model spec '{val}'", file=sys.stderr)
+                return 2
+            if spec["id"] in seen_ids:
+                print(f"decl mcp: duplicate artifact id '{spec['id']}'", file=sys.stderr)
+                return 2
+            seen_ids.add(spec["id"])
+            model_specs.append(spec)
+        elif a == "--transition":
+            i += 1
+            val = mcp_args[i] if i < len(mcp_args) else ""
+            if not val:
+                print("decl mcp: --transition requires [id=]path", file=sys.stderr)
+                return 2
+            spec = _parse_named_path_spec(val, r"\.(transition\.json|json)$")
+            if spec is None:
+                print(f"decl mcp: invalid --transition spec '{val}'", file=sys.stderr)
+                return 2
+            if spec["id"] in seen_ids:
+                print(f"decl mcp: duplicate artifact id '{spec['id']}'", file=sys.stderr)
+                return 2
+            seen_ids.add(spec["id"])
+            transition_specs.append(spec)
+        elif a == "--pin":
+            i += 1
+            val = mcp_args[i] if i < len(mcp_args) else ""
+            if not val:
+                print("decl mcp: --pin requires [id=]sha256", file=sys.stderr)
+                return 2
+            eq = val.find("=")
+            if eq == 0:
+                print(f"decl mcp: invalid --pin spec '{val}'", file=sys.stderr)
+                return 2
+            if eq > 0:
+                pid = val[:eq].strip()
+                sha = val[eq + 1 :].strip()
+                if not pid or not sha:
+                    print(f"decl mcp: invalid --pin spec '{val}'", file=sys.stderr)
+                    return 2
+                named_pins[pid] = sha
+            else:
+                bare_pins.append(val.strip())
+        elif a == "--rule-policy":
+            i += 1
+            val = mcp_args[i] if i < len(mcp_args) else ""
+            if val in ("locked", "mutable"):
+                rule_policy = val
+            elif val in ("append-only", "append_only"):
+                rule_policy = "append_only"
+            else:
+                print(
+                    "decl mcp: --rule-policy must be locked|append-only|mutable",
+                    file=sys.stderr,
+                )
+                return 2
+        elif a == "--allow-rule-weakening":
+            forbid_rule_weakening = False
+        elif a == "--inspect-only":
+            data_policy = "inspect_only"
+        elif a == "--allow-extension":
+            i += 1
+            ext = mcp_args[i] if i < len(mcp_args) else ""
+            if not ext:
+                print("decl mcp: --allow-extension requires extension name", file=sys.stderr)
+                return 2
+            if ext not in allowed_extensions:
+                allowed_extensions.append(ext)
+        elif a == "--advertise-locked-policy-tools":
+            advertise_locked_policy_tools = True
+        else:
+            print(f"decl mcp: unknown option '{a}'", file=sys.stderr)
+            return 2
+        i += 1
+
+    total_artifacts = len(model_specs) + len(transition_specs)
+    if bare_pins and (len(bare_pins) > 1 or total_artifacts != 1):
+        print(
+            "decl mcp: --pin <sha256> without id= requires exactly one artifact",
+            file=sys.stderr,
+        )
+        return 2
+    for pin_id in named_pins:
+        if pin_id not in seen_ids:
+            print(f"decl mcp: --pin references unknown artifact id '{pin_id}'", file=sys.stderr)
+            return 2
+
+    sole_pin = bare_pins[0] if len(bare_pins) == 1 else None
+    ws = AgentWorkspace(
+        policy={
+            "rule_policy": rule_policy,
+            "forbid_rule_weakening": forbid_rule_weakening,
+            "advertise_locked_policy_tools": advertise_locked_policy_tools,
+            "data_policy": data_policy,
+            "extension_policy": {
+                "allow_non_portable": bool(allowed_extensions),
+                "allowed_extensions": allowed_extensions,
+            },
+        }
+    )
+
+    try:
+        for spec in model_specs:
+            file_path = os.path.abspath(spec["path"])
+            if not os.path.exists(file_path):
+                print(f"decl mcp: model file not found: {spec['path']}", file=sys.stderr)
+                return 1
+            expected_sha = named_pins.get(spec["id"], sole_pin)
+            pinned = expected_sha is not None or rule_policy != "mutable"
+            opts: dict[str, Any] = {"source": spec["path"], "pinned": pinned}
+            if expected_sha is not None:
+                opts["expected_sha256"] = expected_sha
+            lower = file_path.lower()
+            if lower.endswith(".decl"):
+                ir_res = universe_to_ir(file_path)
+                if not ir_res["ok"] or ir_res["envelope"] is None:
+                    diags = ir_res["diagnostics"]
+                    msg = diags[0]["message"] if diags else f"failed to compile {spec['path']}"
+                    print(f"decl mcp: {msg}", file=sys.stderr)
+                    return 1
+                ws.register_model(spec["id"], ir_res["envelope"], opts)
+            else:
+                with open(file_path, encoding="utf-8") as fh:
+                    text = fh.read()
+                if lower.endswith(".ir.json"):
+                    ws.register_model(spec["id"], text, opts)
+                elif lower.endswith(".schema.json"):
+                    parsed = json.loads(text)
+                    if not isinstance(parsed, dict):
+                        print(f"decl mcp: {spec['path']} must be a JSON object", file=sys.stderr)
+                        return 1
+                    ws.register_schema(spec["id"], parsed, opts)
+                else:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict) and parsed.get("ir_version") in (
+                        "decl-ir/v1",
+                        "1.0",
+                    ):
+                        ws.register_model(spec["id"], text, opts)
+                    elif isinstance(parsed, dict):
+                        ws.register_schema(spec["id"], parsed, opts)
+                    else:
+                        print(
+                            f"decl mcp: unsupported model file {spec['path']}",
+                            file=sys.stderr,
+                        )
+                        return 1
+
+        for spec in transition_specs:
+            file_path = os.path.abspath(spec["path"])
+            if not os.path.exists(file_path):
+                print(f"decl mcp: transition file not found: {spec['path']}", file=sys.stderr)
+                return 1
+            expected_sha = named_pins.get(spec["id"], sole_pin)
+            pinned = expected_sha is not None or rule_policy != "mutable"
+            with open(file_path, encoding="utf-8") as fh:
+                text = fh.read()
+            opts = {"source": spec["path"], "pinned": pinned}
+            if expected_sha is not None:
+                opts["expected_sha256"] = expected_sha
+            ws.register_transition(spec["id"], text, opts)
+    except Exception as exc:
+        print(f"decl mcp: {exc}", file=sys.stderr)
+        return 1
+
+    server = McpServerCore(ws)
+    for line in sys.stdin:
+        out = server.handle_line(line)
+        if out is not None:
+            sys.stdout.write(f"{out}\n")
+            sys.stdout.flush()
+    return 0

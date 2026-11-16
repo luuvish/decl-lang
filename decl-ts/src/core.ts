@@ -74,3 +74,5 @@ export const Expr = schemaExpr;
 export * from './json-schema.ts';
 /** State transitions, persistent entity identities, diffs, bounded traces, 3-way merge, and adapters (`decl-transition/v1`). */
 export * from './transition.ts';
+/** Stage 4 parser-free AI agent workspace, authority gate, audit chain, and MCP server core. */
+export * from './mcp.ts';

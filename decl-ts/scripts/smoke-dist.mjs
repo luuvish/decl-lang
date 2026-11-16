@@ -211,5 +211,39 @@ check(
   stage3Lib.stderr + stage3Lib.stdout,
 );
 
+const mcpVer = spawnSync(bin, ['mcp', '--version'], { encoding: 'utf8', env });
+check(
+  'installed decl mcp --version',
+  mcpVer.status === 0 && mcpVer.stdout.trim().startsWith('decl-mcp '),
+  mcpVer.stderr + mcpVer.stdout,
+);
+
+writeFileSync(
+  join(dir, 'core-mcp.mjs'),
+  `
+import { AgentWorkspace, McpServerCore, Type, TypeCompiler } from 'decl-lang/core';
+const Box = Type.Object({ n: Type.Integer({ minimum: 1 }) }, { name: 'Box' });
+const ws = new AgentWorkspace({ policy: { rule_policy: 'locked' } });
+ws.registerSchema('box', TypeCompiler.compile(Box));
+const srv = new McpServerCore(ws);
+const resp = JSON.parse(srv.handleLine(JSON.stringify({
+  jsonrpc: '2.0',
+  id: 1,
+  method: 'tools/call',
+  params: { name: 'model_validate', arguments: { model_id: 'box', value: { n: 2 } } },
+})));
+console.log(JSON.stringify({ ok: resp.result.structuredContent.ok, chain: ws.verifyAuditChain() }));
+`,
+);
+const stage4Lib = spawnSync('node', [join(dir, 'core-mcp.mjs')], {
+  encoding: 'utf8',
+  cwd: dir,
+});
+check(
+  'decl-lang/core Stage 4 AgentWorkspace & McpServerCore run without initParser',
+  stage4Lib.status === 0 && stage4Lib.stdout.trim() === '{"ok":true,"chain":true}',
+  stage4Lib.stderr + stage4Lib.stdout,
+);
+
 console.log(`\nTOTAL ${pass} ok, ${fail} failed`);
 process.exitCode = fail > 0 ? 1 : 0;

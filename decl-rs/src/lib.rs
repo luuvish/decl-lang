@@ -15,6 +15,7 @@ pub mod infer;
 pub mod ir;
 pub mod json_schema;
 pub mod lsp;
+pub mod mcp;
 pub mod module;
 pub mod package;
 pub mod parse;
@@ -37,6 +38,7 @@ pub mod core {
     pub use crate::core_model::*;
     pub use crate::ir::*;
     pub use crate::json_schema::*;
+    pub use crate::mcp::*;
     pub use crate::module::{link_modules, load_modules, ModuleUnit};
     pub use crate::schema::*;
     pub use crate::transition::*;

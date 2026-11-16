@@ -9,7 +9,8 @@
 //   decl repl [file.decl] [--input n=doc.json]... [--script file]
 //                                             an interactive session (repl.ts, docs/tooling/02_repl.md)
 import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync } from 'node:fs';
-import { resolve as absPath, dirname } from 'node:path';
+import { resolve as absPath, dirname, basename } from 'node:path';
+import { createInterface } from 'node:readline';
 import { initParser } from './node.ts';
 import { readJson } from './semantics.ts';
 import { isYamlPath, readYaml, toJson } from './yaml.ts';
@@ -21,6 +22,8 @@ import { loadModules, runUniverse } from './module.ts';
 import { openPackageUniverse, verifyLock } from './package.ts';
 import { judgeCorpus } from './conformance.ts';
 import { format, initFormatter } from './fmt.ts';
+import { universeToIr } from './ir.ts';
+import { AgentWorkspace, McpServerCore, type AuthorityPolicy, type RulePolicy } from './mcp.ts';
 import { runRepl } from './repl.ts';
 import { VERSION } from './version.ts';
 import { Worker, isMainThread } from 'node:worker_threads';
@@ -38,6 +41,11 @@ if (cmd === 'repl') {
   await initParser();
   await initFormatter();
   process.exit(await runRepl(args));
+}
+
+// `decl mcp`: newline-delimited JSON-RPC 2.0 stdio host (docs/design/09_stage4_mcp_agent_tools.md)
+if (cmd === 'mcp') {
+  process.exit(await runMcp(args));
 }
 
 // the other commands run on a thread with a large stack and heap: a member
@@ -583,6 +591,269 @@ async function main(): Promise<number> {
     default:
       return usage();
   }
+}
+
+type ArtifactSpec = {
+  id: string;
+  path: string;
+};
+
+function parseNamedPathSpec(raw: string, suffixPattern: RegExp): ArtifactSpec | null {
+  const eq = raw.indexOf('=');
+  if (eq === 0) return null;
+  if (eq > 0) {
+    const id = raw.slice(0, eq).trim();
+    const path = raw.slice(eq + 1);
+    if (!id || !path) return null;
+    return { id, path };
+  }
+  const stem = basename(raw).replace(suffixPattern, '');
+  if (!stem) return null;
+  return { id: stem, path: raw };
+}
+
+function mcpUsage(): number {
+  console.log(`usage:
+  decl mcp --version
+  decl mcp --help
+  decl mcp [--model [id=]path]... [--transition [id=]path]... [--pin [id=]sha256]...
+           [--rule-policy locked|append-only|mutable] [--allow-rule-weakening]
+           [--inspect-only] [--allow-extension name]... [--advertise-locked-policy-tools]`);
+  return 0;
+}
+
+async function runMcp(mcpArgs: string[]): Promise<number> {
+  if (mcpArgs.includes('--version')) {
+    console.log(`decl-mcp ${VERSION}`);
+    return 0;
+  }
+  if (mcpArgs.includes('--help') || mcpArgs.includes('-h')) {
+    return mcpUsage();
+  }
+
+  const modelSpecs: ArtifactSpec[] = [];
+  const transitionSpecs: ArtifactSpec[] = [];
+  const namedPins = new Map<string, string>();
+  const barePins: string[] = [];
+  const seenIds = new Set<string>();
+  let rulePolicy: RulePolicy = 'locked';
+  let forbidRuleWeakening = true;
+  let dataPolicy: 'validate_and_evaluate' | 'inspect_only' = 'validate_and_evaluate';
+  let advertiseLockedPolicyTools = true;
+  const allowedExtensions: string[] = [];
+
+  for (let i = 0; i < mcpArgs.length; i += 1) {
+    const a = mcpArgs[i];
+    switch (a) {
+      case '--model': {
+        const val = mcpArgs[++i];
+        if (!val) {
+          console.error('decl mcp: --model requires [id=]path');
+          return 2;
+        }
+        const spec = parseNamedPathSpec(val, /\.(ir\.json|schema\.json|decl|json)$/i);
+        if (!spec) {
+          console.error(`decl mcp: invalid --model spec '${val}'`);
+          return 2;
+        }
+        if (seenIds.has(spec.id)) {
+          console.error(`decl mcp: duplicate artifact id '${spec.id}'`);
+          return 2;
+        }
+        seenIds.add(spec.id);
+        modelSpecs.push(spec);
+        break;
+      }
+      case '--transition': {
+        const val = mcpArgs[++i];
+        if (!val) {
+          console.error('decl mcp: --transition requires [id=]path');
+          return 2;
+        }
+        const spec = parseNamedPathSpec(val, /\.(transition\.json|json)$/i);
+        if (!spec) {
+          console.error(`decl mcp: invalid --transition spec '${val}'`);
+          return 2;
+        }
+        if (seenIds.has(spec.id)) {
+          console.error(`decl mcp: duplicate artifact id '${spec.id}'`);
+          return 2;
+        }
+        seenIds.add(spec.id);
+        transitionSpecs.push(spec);
+        break;
+      }
+      case '--pin': {
+        const val = mcpArgs[++i];
+        if (!val) {
+          console.error('decl mcp: --pin requires [id=]sha256');
+          return 2;
+        }
+        const eq = val.indexOf('=');
+        if (eq === 0) {
+          console.error(`decl mcp: invalid --pin spec '${val}'`);
+          return 2;
+        }
+        if (eq > 0) {
+          const id = val.slice(0, eq).trim();
+          const sha = val.slice(eq + 1).trim();
+          if (!id || !sha) {
+            console.error(`decl mcp: invalid --pin spec '${val}'`);
+            return 2;
+          }
+          namedPins.set(id, sha);
+        } else {
+          barePins.push(val.trim());
+        }
+        break;
+      }
+      case '--rule-policy': {
+        const val = mcpArgs[++i];
+        if (val === 'locked' || val === 'mutable') {
+          rulePolicy = val;
+        } else if (val === 'append-only' || val === 'append_only') {
+          rulePolicy = 'append_only';
+        } else {
+          console.error(`decl mcp: --rule-policy must be locked|append-only|mutable`);
+          return 2;
+        }
+        break;
+      }
+      case '--allow-rule-weakening':
+        forbidRuleWeakening = false;
+        break;
+      case '--inspect-only':
+        dataPolicy = 'inspect_only';
+        break;
+      case '--allow-extension': {
+        const ext = mcpArgs[++i];
+        if (!ext) {
+          console.error('decl mcp: --allow-extension requires extension name');
+          return 2;
+        }
+        if (!allowedExtensions.includes(ext)) allowedExtensions.push(ext);
+        break;
+      }
+      case '--advertise-locked-policy-tools':
+        advertiseLockedPolicyTools = true;
+        break;
+      default:
+        console.error(`decl mcp: unknown option '${a}'`);
+        return 2;
+    }
+  }
+
+  const totalArtifacts = modelSpecs.length + transitionSpecs.length;
+  if (barePins.length > 0) {
+    if (barePins.length > 1 || totalArtifacts !== 1) {
+      console.error('decl mcp: --pin <sha256> without id= requires exactly one artifact');
+      return 2;
+    }
+  }
+  for (const pinId of namedPins.keys()) {
+    if (!seenIds.has(pinId)) {
+      console.error(`decl mcp: --pin references unknown artifact id '${pinId}'`);
+      return 2;
+    }
+  }
+
+  const solePin = barePins.length === 1 ? barePins[0] : undefined;
+  const policy: AuthorityPolicy = {
+    rule_policy: rulePolicy,
+    forbid_rule_weakening: forbidRuleWeakening,
+    advertise_locked_policy_tools: advertiseLockedPolicyTools,
+    data_policy: dataPolicy,
+    extension_policy: {
+      allow_non_portable: allowedExtensions.length > 0,
+      allowed_extensions: allowedExtensions,
+    },
+  };
+  const workspace = new AgentWorkspace({ policy });
+
+  let parserReady = false;
+  try {
+    for (const spec of modelSpecs) {
+      const filePath = absPath(spec.path);
+      if (!existsSync(filePath)) {
+        console.error(`decl mcp: model file not found: ${spec.path}`);
+        return 1;
+      }
+      const expectedSha = namedPins.get(spec.id) ?? solePin;
+      const pinned = expectedSha !== undefined || rulePolicy !== 'mutable';
+      const opts = {
+        source: spec.path,
+        pinned,
+        ...(expectedSha !== undefined ? { expectedSha256: expectedSha } : {}),
+      };
+      if (filePath.toLowerCase().endsWith('.decl')) {
+        if (!parserReady) {
+          await initParser();
+          parserReady = true;
+        }
+        const irRes = universeToIr(filePath);
+        if (!irRes.ok || !irRes.envelope) {
+          const msg = irRes.diagnostics[0]?.message ?? `failed to compile ${spec.path}`;
+          console.error(`decl mcp: ${msg}`);
+          return 1;
+        }
+        workspace.registerModel(spec.id, irRes.envelope, opts);
+      } else {
+        const text = readFileSync(filePath, 'utf8');
+        if (filePath.toLowerCase().endsWith('.ir.json')) {
+          workspace.registerModel(spec.id, text, opts);
+        } else if (filePath.toLowerCase().endsWith('.schema.json')) {
+          const parsed: unknown = JSON.parse(text);
+          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+            console.error(`decl mcp: ${spec.path} must be a JSON object`);
+            return 1;
+          }
+          workspace.registerSchema(spec.id, parsed as Record<string, unknown>, opts);
+        } else {
+          const parsed: unknown = JSON.parse(text);
+          if (
+            typeof parsed === 'object' &&
+            parsed !== null &&
+            !Array.isArray(parsed) &&
+            (parsed as Record<string, unknown>).ir_version === 'decl-ir/v1'
+          ) {
+            workspace.registerModel(spec.id, text, opts);
+          } else if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+            workspace.registerSchema(spec.id, parsed as Record<string, unknown>, opts);
+          } else {
+            console.error(`decl mcp: unsupported model file ${spec.path}`);
+            return 1;
+          }
+        }
+      }
+    }
+
+    for (const spec of transitionSpecs) {
+      const filePath = absPath(spec.path);
+      if (!existsSync(filePath)) {
+        console.error(`decl mcp: transition file not found: ${spec.path}`);
+        return 1;
+      }
+      const expectedSha = namedPins.get(spec.id) ?? solePin;
+      const pinned = expectedSha !== undefined || rulePolicy !== 'mutable';
+      const text = readFileSync(filePath, 'utf8');
+      workspace.registerTransition(spec.id, text, {
+        source: spec.path,
+        pinned,
+        ...(expectedSha !== undefined ? { expectedSha256: expectedSha } : {}),
+      });
+    }
+  } catch (e: unknown) {
+    console.error(`decl mcp: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
+  }
+
+  const server = new McpServerCore(workspace);
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of rl) {
+    const out = server.handleLine(line);
+    if (out !== null) process.stdout.write(`${out}\n`);
+  }
+  return 0;
 }
 
 function usage(): number {

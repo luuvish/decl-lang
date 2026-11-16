@@ -555,8 +555,8 @@ def _enc_tr_expr(x: Mapping[str, Any]) -> str:
         return f'{{"e":"call","fn":{_enc_tr_expr(x["fn"])},"args":[{args}]}}'
     if k == "member":
         p = ['"e":"member"', f'"x":{_enc_tr_expr(x["x"])}', f'"name":{json_str(x["name"])}']
-        if x.get("safe") is not None:
-            p.append('"safe":true' if x["safe"] else '"safe":false')
+        if x.get("safe"):
+            p.append('"safe":true')
         return "{" + ",".join(p) + "}"
     if k == "index":
         return f'{{"e":"index","x":{_enc_tr_expr(x["x"])},"i":{_enc_tr_expr(x["i"])}}}'
@@ -713,8 +713,8 @@ def _enc_tr_diag_decl(d: Mapping[str, Any]) -> str:
         f'"severity":{json_str(d["severity"])}',
         f'"template":{_enc_tr_template(d["template"])}',
     ]
-    if d.get("exported") is not None:
-        parts.append('"exported":true' if d["exported"] else '"exported":false')
+    if d.get("exported"):
+        parts.append('"exported":true')
     return "{" + ",".join(parts) + "}"
 
 

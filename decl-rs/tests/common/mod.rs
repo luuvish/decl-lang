@@ -62,6 +62,9 @@ pub mod api_corpus;
 #[path = "../../examples/ir_corpus.rs"]
 #[allow(dead_code)]
 pub mod ir_corpus;
+#[path = "../../examples/mcp_corpus.rs"]
+#[allow(dead_code)]
+pub mod mcp_corpus;
 #[path = "../../examples/schema_corpus.rs"]
 #[allow(dead_code)]
 pub mod schema_corpus;

@@ -699,6 +699,10 @@ pub fn main(args: Vec<String>) -> i32 {
     if cmd == "repl" {
         return crate::repl::run_repl(args[1..].to_vec());
     }
+    // `decl mcp`: newline-delimited JSON-RPC 2.0 stdio host (docs/design/09_stage4_mcp_agent_tools.md)
+    if cmd == "mcp" {
+        return run_mcp(&args[1..]);
+    }
     let mut flags: HashMap<String, String> = HashMap::new();
     let mut input_flags: Vec<String> = vec![]; // --input name=doc.json, repeatable
     let mut output_flags: Vec<String> = vec![]; // --output name[=file|dir|-], repeatable
@@ -918,4 +922,363 @@ pub fn main(args: Vec<String>) -> i32 {
         }
         _ => usage(),
     }
+}
+
+struct McpArtifactSpec {
+    id: String,
+    path: String,
+}
+
+fn parse_named_path_spec(raw: &str, suffixes: &[&str]) -> Option<McpArtifactSpec> {
+    if let Some((left, right)) = raw.split_once('=') {
+        let id = left.trim();
+        if id.is_empty() || right.is_empty() {
+            return None;
+        }
+        return Some(McpArtifactSpec {
+            id: id.to_string(),
+            path: right.to_string(),
+        });
+    }
+    let file_name = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw);
+    let lower = file_name.to_ascii_lowercase();
+    let mut stem = file_name;
+    for suf in suffixes {
+        if lower.ends_with(suf) && file_name.len() >= suf.len() {
+            stem = &file_name[..file_name.len() - suf.len()];
+            break;
+        }
+    }
+    if stem.is_empty() {
+        return None;
+    }
+    Some(McpArtifactSpec {
+        id: stem.to_string(),
+        path: raw.to_string(),
+    })
+}
+
+fn mcp_usage() -> i32 {
+    println!(
+        "usage:\n  decl mcp --version\n  decl mcp --help\n  decl mcp [--model [id=]path]... [--transition [id=]path]... [--pin [id=]sha256]...\n           [--rule-policy locked|append-only|mutable] [--allow-rule-weakening]\n           [--inspect-only] [--allow-extension name]... [--advertise-locked-policy-tools]"
+    );
+    0
+}
+
+fn run_mcp(mcp_args: &[String]) -> i32 {
+    use crate::core_model::{json_to_core_value, CoreValue};
+    use crate::ir::universe_to_ir;
+    use crate::mcp::{
+        AgentWorkspace, AuthorityPolicy, DataPolicy, ExtensionPolicy, McpServerCore,
+        RegisterArtifactOptions, RulePolicy, SecretPolicy,
+    };
+    use std::collections::HashSet;
+    use std::io::{BufRead, Write};
+
+    if mcp_args.iter().any(|a| a == "--version") {
+        println!("decl-mcp {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+    if mcp_args.iter().any(|a| a == "--help" || a == "-h") {
+        return mcp_usage();
+    }
+
+    let mut model_specs: Vec<McpArtifactSpec> = Vec::new();
+    let mut transition_specs: Vec<McpArtifactSpec> = Vec::new();
+    let mut named_pins: HashMap<String, String> = HashMap::new();
+    let mut bare_pins: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut rule_policy = RulePolicy::Locked;
+    let mut forbid_rule_weakening = true;
+    let mut data_policy = DataPolicy::ValidateAndEvaluate;
+    let mut advertise_locked_policy_tools = true;
+    let mut allowed_extensions: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < mcp_args.len() {
+        let a = mcp_args[i].as_str();
+        match a {
+            "--model" => {
+                i += 1;
+                let Some(val) = mcp_args.get(i) else {
+                    eprintln!("decl mcp: --model requires [id=]path");
+                    return 2;
+                };
+                if val.is_empty() {
+                    eprintln!("decl mcp: --model requires [id=]path");
+                    return 2;
+                }
+                let Some(spec) =
+                    parse_named_path_spec(val, &[".ir.json", ".schema.json", ".decl", ".json"])
+                else {
+                    eprintln!("decl mcp: invalid --model spec '{val}'");
+                    return 2;
+                };
+                if !seen_ids.insert(spec.id.clone()) {
+                    eprintln!("decl mcp: duplicate artifact id '{}'", spec.id);
+                    return 2;
+                }
+                model_specs.push(spec);
+            }
+            "--transition" => {
+                i += 1;
+                let Some(val) = mcp_args.get(i) else {
+                    eprintln!("decl mcp: --transition requires [id=]path");
+                    return 2;
+                };
+                if val.is_empty() {
+                    eprintln!("decl mcp: --transition requires [id=]path");
+                    return 2;
+                }
+                let Some(spec) = parse_named_path_spec(val, &[".transition.json", ".json"]) else {
+                    eprintln!("decl mcp: invalid --transition spec '{val}'");
+                    return 2;
+                };
+                if !seen_ids.insert(spec.id.clone()) {
+                    eprintln!("decl mcp: duplicate artifact id '{}'", spec.id);
+                    return 2;
+                }
+                transition_specs.push(spec);
+            }
+            "--pin" => {
+                i += 1;
+                let Some(val) = mcp_args.get(i) else {
+                    eprintln!("decl mcp: --pin requires [id=]sha256");
+                    return 2;
+                };
+                if val.is_empty() {
+                    eprintln!("decl mcp: --pin requires [id=]sha256");
+                    return 2;
+                }
+                if let Some((left, right)) = val.split_once('=') {
+                    let id = left.trim();
+                    let sha = right.trim();
+                    if id.is_empty() || sha.is_empty() {
+                        eprintln!("decl mcp: invalid --pin spec '{val}'");
+                        return 2;
+                    }
+                    named_pins.insert(id.to_string(), sha.to_string());
+                } else {
+                    bare_pins.push(val.trim().to_string());
+                }
+            }
+            "--rule-policy" => {
+                i += 1;
+                let Some(val) = mcp_args.get(i) else {
+                    eprintln!("decl mcp: --rule-policy must be locked|append-only|mutable");
+                    return 2;
+                };
+                let Some(rp) = RulePolicy::parse_str(val) else {
+                    eprintln!("decl mcp: --rule-policy must be locked|append-only|mutable");
+                    return 2;
+                };
+                rule_policy = rp;
+            }
+            "--allow-rule-weakening" => {
+                forbid_rule_weakening = false;
+            }
+            "--inspect-only" => {
+                data_policy = DataPolicy::InspectOnly;
+            }
+            "--allow-extension" => {
+                i += 1;
+                let Some(ext) = mcp_args.get(i) else {
+                    eprintln!("decl mcp: --allow-extension requires extension name");
+                    return 2;
+                };
+                if ext.is_empty() {
+                    eprintln!("decl mcp: --allow-extension requires extension name");
+                    return 2;
+                }
+                if !allowed_extensions.contains(ext) {
+                    allowed_extensions.push(ext.clone());
+                }
+            }
+            "--advertise-locked-policy-tools" => {
+                advertise_locked_policy_tools = true;
+            }
+            other => {
+                eprintln!("decl mcp: unknown option '{other}'");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let total_artifacts = model_specs.len() + transition_specs.len();
+    if !bare_pins.is_empty() && (bare_pins.len() > 1 || total_artifacts != 1) {
+        eprintln!("decl mcp: --pin <sha256> without id= requires exactly one artifact");
+        return 2;
+    }
+    for pin_id in named_pins.keys() {
+        if !seen_ids.contains(pin_id) {
+            eprintln!("decl mcp: --pin references unknown artifact id '{pin_id}'");
+            return 2;
+        }
+    }
+
+    let sole_pin = if bare_pins.len() == 1 {
+        Some(bare_pins[0].as_str())
+    } else {
+        None
+    };
+    let mut workspace = AgentWorkspace::new(Some(AuthorityPolicy {
+        rule_policy: Some(rule_policy),
+        forbid_rule_weakening: Some(forbid_rule_weakening),
+        advertise_locked_policy_tools: Some(advertise_locked_policy_tools),
+        data_policy: Some(data_policy),
+        extension_policy: Some(ExtensionPolicy {
+            allow_non_portable: !allowed_extensions.is_empty(),
+            allowed_extensions,
+        }),
+        secret_policy: Some(SecretPolicy::default()),
+    }));
+
+    for spec in &model_specs {
+        let abs = std::path::absolute(&spec.path).unwrap_or_else(|_| PathBuf::from(&spec.path));
+        if !abs.exists() {
+            eprintln!("decl mcp: model file not found: {}", spec.path);
+            return 1;
+        }
+        let expected_sha = named_pins
+            .get(&spec.id)
+            .map(String::as_str)
+            .or(sole_pin)
+            .map(str::to_string);
+        let pinned = expected_sha.is_some() || rule_policy != RulePolicy::Mutable;
+        let opts = RegisterArtifactOptions {
+            pinned: Some(pinned),
+            expected_sha256: expected_sha,
+            source: Some(spec.path.clone()),
+        };
+        let lower_path = abs.to_string_lossy().to_ascii_lowercase();
+        if lower_path.ends_with(".decl") {
+            let abs_str = abs.to_string_lossy();
+            let ir_res = universe_to_ir(&abs_str);
+            let Some(env) = ir_res.envelope else {
+                let msg = ir_res
+                    .diagnostics
+                    .first()
+                    .map(|d| d.message.clone())
+                    .unwrap_or_else(|| format!("failed to compile {}", spec.path));
+                eprintln!("decl mcp: {msg}");
+                return 1;
+            };
+            if !ir_res.ok {
+                let msg = ir_res
+                    .diagnostics
+                    .first()
+                    .map(|d| d.message.clone())
+                    .unwrap_or_else(|| format!("failed to compile {}", spec.path));
+                eprintln!("decl mcp: {msg}");
+                return 1;
+            }
+            if let Err(err) = workspace.register_model(&spec.id, &env, Some(&opts)) {
+                eprintln!("decl mcp: {err}");
+                return 1;
+            }
+        } else {
+            let text = match std::fs::read_to_string(&abs) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("decl mcp: {e}");
+                    return 1;
+                }
+            };
+            if lower_path.ends_with(".ir.json") {
+                if let Err(err) = workspace.register_model(&spec.id, text.as_str(), Some(&opts)) {
+                    eprintln!("decl mcp: {err}");
+                    return 1;
+                }
+            } else if lower_path.ends_with(".schema.json") {
+                let parsed = match json_to_core_value(&text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("decl mcp: {e}");
+                        return 1;
+                    }
+                };
+                if !matches!(parsed, CoreValue::Object(_)) {
+                    eprintln!("decl mcp: {} must be a JSON object", spec.path);
+                    return 1;
+                }
+                if let Err(err) = workspace.register_schema(&spec.id, &parsed, Some(&opts)) {
+                    eprintln!("decl mcp: {err}");
+                    return 1;
+                }
+            } else {
+                let parsed = match json_to_core_value(&text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("decl mcp: {e}");
+                        return 1;
+                    }
+                };
+                let CoreValue::Object(entries) = &parsed else {
+                    eprintln!("decl mcp: unsupported model file {}", spec.path);
+                    return 1;
+                };
+                let is_ir = entries.iter().any(|(k, v)| {
+                    k == "ir_version"
+                        && matches!(v, CoreValue::Str(s) if s == "decl-ir/v1" || s == "1.0")
+                });
+                let res = if is_ir {
+                    workspace.register_model(&spec.id, text.as_str(), Some(&opts))
+                } else {
+                    workspace.register_schema(&spec.id, &parsed, Some(&opts))
+                };
+                if let Err(err) = res {
+                    eprintln!("decl mcp: {err}");
+                    return 1;
+                }
+            }
+        }
+    }
+
+    for spec in &transition_specs {
+        let abs = std::path::absolute(&spec.path).unwrap_or_else(|_| PathBuf::from(&spec.path));
+        if !abs.exists() {
+            eprintln!("decl mcp: transition file not found: {}", spec.path);
+            return 1;
+        }
+        let expected_sha = named_pins
+            .get(&spec.id)
+            .map(String::as_str)
+            .or(sole_pin)
+            .map(str::to_string);
+        let pinned = expected_sha.is_some() || rule_policy != RulePolicy::Mutable;
+        let text = match std::fs::read_to_string(&abs) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("decl mcp: {e}");
+                return 1;
+            }
+        };
+        let opts = RegisterArtifactOptions {
+            pinned: Some(pinned),
+            expected_sha256: expected_sha,
+            source: Some(spec.path.clone()),
+        };
+        if let Err(err) = workspace.register_transition(&spec.id, text.as_str(), Some(&opts)) {
+            eprintln!("decl mcp: {err}");
+            return 1;
+        }
+    }
+
+    let mut server = McpServerCore::new(workspace);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out_lock = stdout.lock();
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break };
+        if let Some(resp) = server.handle_line(&line) {
+            if writeln!(out_lock, "{resp}").is_err() || out_lock.flush().is_err() {
+                break;
+            }
+        }
+    }
+    0
 }
