@@ -1,6 +1,6 @@
 # Stage 1 Design: Semantic Core Separation
 
-Status: informative design draft, version 0.1, 2026-11-14.
+Status: adopted architecture design — delivered (Stage 1 / Work Packages A–D, 2026-11-14).
 Follow-up design for [05. Semantic Core Strategy](05_semantic_core_strategy.md) §5, §11 (Work Packages A–B), and §12.
 
 ## Framing and authority
@@ -279,14 +279,14 @@ Shared conformance cases added under a new corpus `tests/ir/` and verified acros
 
 ### 6.2 Implementation sequence
 
-1. **Slice Step 1 — Internal seams (no public IR API yet):**
+1. **Slice Step 1 — Internal seams (no public IR API yet)** *(Completed — commit `9eabcbf`)*:
    - Extract pure `linkModules` from file I/O in `module.{ts,rs,py}`.
    - Split surface check `checkSurface` (`E4052`) out of `checkModule` in `checker.{ts,rs,py}` (called automatically by `evaluateSource`, `api`, `cli`, `lsp`, `session` so external behavior is unchanged).
    - Gate: `make lint && make verify` green across all three implementations.
-2. **Slice Step 2 — Reference implementation (`decl-ts`) + shared `tests/ir/` corpus:**
+2. **Slice Step 2 — Reference implementation (`decl-ts`) + shared `tests/ir/` corpus** *(Completed — commit `9eabcbf`)*:
    - Implement `decl-ts/src/ir.ts` (`decl-ir/v1` types, `sourceToIr`, `universeToIr`, `parseIr`, `serializeIr`, `irToDecls`) and `decl-ts/src/core-model.ts` (`defineModel` builders, `compileModel`, `CompiledModel`, `ModelSummary`, lossless `CoreInput`/`CoreValue`), re-exported from [`decl-ts/src/core.ts`](../../decl-ts/src/core.ts).
    - Author the `tests/ir/` corpus and expected golden outputs + `decl-ts/tests/ir_test.ts`.
-3. **Slice Step 3 — Faithful Rust & Python ports + parity harness integration:**
+3. **Slice Step 3 — Faithful Rust & Python ports + parity harness integration** *(Completed — commit `9eabcbf`)*:
    - Port `ir.{rs,py}` and `core_model.{rs,py}` in [`decl-rs/src/`](../../decl-rs/src) and [`decl-py/src/decl/`](../../decl-py/src/decl), exported via `decl_lang::core` and `decl.core`.
    - Add `decl-rs/tests/ir_test.rs` and `decl-py/tests/ir_test.py`, and add `ir` rows to `tests/parity/differential.py` (following [`tests/README.md`](../../tests/README.md) and [`tests/api/README.md`](../../tests/api/README.md)).
    - Gate: `make lint && make verify` green with 0 differences across all three implementations.

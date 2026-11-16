@@ -31,6 +31,7 @@ here, and nothing was migrated from earlier work.
 | 8 | Crate documentation | rustdoc on docs.rs; the Python and JavaScript API docs to the same bar | **done — 2026-09-06** |
 | 9 | Website | design, content, playground | **done — 2026-09-06** (the identity and theme, the content, the playground) |
 | 10 | Renderer | `@render`, documents in YAML, `--format` / `--indent`, templates and fan-out | done (2026-09-06) |
+| 11 | Semantic core, host schemas, transitions & MCP | `decl-ir/v1`, `Type.*` + JSON Schema 2020-12, `decl-transition/v1`, `AgentWorkspace` + `decl mcp` | **delivered — 2026-11-16** (Work Packages A–I across `decl-ts`, `decl-rs`, `decl-py`; zero new mandatory dependencies; normative spec v0.4.6 unchanged) |
 
 ---
 
@@ -329,6 +330,35 @@ band).
 **Exit criteria**: every renderer row of the harness identical across
 the three · every key of `@render`, every construct of the dialect, and
 every text form documented, each with a corpus case.
+
+---
+
+## Phase 11 — Semantic core, host schemas, state transitions, and MCP
+
+- Portable semantic core separation (`decl-ir/v1`, `CompiledModel`, lossless
+  `CoreValue`), host-language schema descriptors (`Type.*`), symbolic `Expr`,
+  bidirectional dependency graphs, and JSON Schema Draft 2020-12 bridge,
+  state transition contracts (`decl-transition/v1`), entity identity diffs,
+  3-way concurrent merges, and parser-free AI/MCP tooling (`AgentWorkspace`,
+  `AuthorityPolicy`, `computeRuleDelta`, SHA-256 hash-chained `AuditRecord`,
+  `McpServerCore`, `decl mcp`) — [05. Semantic Core Strategy](docs/design/05_semantic_core_strategy.md)
+  through [09. AI Agents and MCP](docs/design/09_stage4_mcp_agent_tools.md),
+  [AI agents and MCP](docs/tooling/06_mcp.md), and the comparative records in
+  [Performance](docs/PERFORMANCE.md) §50–51.
+
+**Delivered** (2026-11-16): Work Packages A–I across `decl-ts`, `decl-rs`, and
+`decl-py` with zero new mandatory runtime dependencies and zero changes to the
+normative v0.4.6 language specification; shared parity corpora
+(`tests/ir/`, `tests/schema/`, `tests/transition/`, `tests/mcp/` including
+scripted `decl mcp` stdio sessions) and packaging smoke checks (`smoke-dist.mjs`,
+`smoke.py`) green across all three implementations.
+
+**Exit criteria**: `.decl` modules and host builders compile to byte-identical
+`decl-ir/v1` · Stage 2 structural fast path, JSON Schema 2020-12 round-trips,
+and dependency graphs agree byte-for-byte · Stage 3 6-phase transitions,
+identity diffs, and 3-way merges pass across all three · Stage 4 authority
+policies, anti-rule-weakening checks, SHA-256 audit chains, and `decl mcp` stdio
+sessions match byte-for-byte under `make verify` (`0 different`).
 
 ---
 

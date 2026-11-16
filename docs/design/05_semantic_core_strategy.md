@@ -1,6 +1,6 @@
 # Decl Semantic Core Strategy
 
-Status: informative strategy draft, version 0.1, 2026-10-24.
+Status: adopted architecture strategy (Work Packages A–I delivered 2026-11-16; originated 2026-10-24).
 Adapted from `Decl_Semantic_Core_Strategy.docx` for the Decl project.
 
 Develop Decl into a portable semantic modeling, evaluation, and validation
@@ -10,14 +10,16 @@ The proposed sequence is to separate the Semantic Core, establish practical
 schema and validator integrations, then explore contracts between immutable
 states. AI and MCP integrations expose that model through tools.
 
-This is a product and architecture proposal, not an approved language revision,
-implementation schedule, or claim of completed features. The
+This is an informative product and architecture strategy, not a normative
+language revision. Technical Work Packages A–I (Stages 1–4) are now delivered
+across all three implementations ([§11.1](#111-implementation-record-work-packages-ai)),
+while the commercial hypotheses in §9 remain empirical. The
 [specification](../specification/01_introduction.md) remains normative, and
 [ROADMAP.md](../../ROADMAP.md) owns implementation phases and their status.
-**Stages 1–3 below are strategy stages, not Roadmap Phases 1–3.** A change to
+**Stages 1–4 below are strategy stages, not Roadmap Phases 1–4.** A change to
 language semantics must update the [design charter](02_design_decisions.md),
 every affected specification chapter, and [REVISIONS.md](../REVISIONS.md)
-together. Recording this proposal does not advance a roadmap phase.
+together.
 
 ## 1 Purpose and strategic hypotheses
 
@@ -436,7 +438,7 @@ or alter the roadmap's completed phase statuses.
 All technical work packages and decision gates A–I have been designed, implemented across `decl-ts`, `decl-rs`, and `decl-py` with zero new mandatory dependencies, and verified byte-identical under `tests/parity/differential.py` (`make verify`):
 
 - **A–D (Stage 1 — Semantic Core & `decl-ir/v1`):** [06. Stage 1: Semantic Core Separation](06_stage1_semantic_core.md), portable `ir` + `core_model` separation, `CompiledModel`, lossless `CoreValue` JSON boundary, and `tests/ir/` parity corpus.
-- **E–F (Stage 2 — Schema, JSON Schema 2020-12, Dependency Graphs & Validator Benchmarks):** [07. Stage 2: Schema and Validator Integration](07_stage2_schema_integration.md), `schema` (`Type.*`, `Expr`, `TypeCompiler`, structural fast path, host adapters) + `json_schema` bidirectional bridges, `tests/schema/` corpus, and cross-language benchmark measurements in [Performance](../PERFORMANCE.md#50-stage-2-validator-comparison-and-hot-path-optimization-2026-11-15).
+- **E–F (Stage 2 — Schema, JSON Schema 2020-12, Dependency Graphs & Validator Benchmarks):** [07. Stage 2: Schema and Validator Integration](07_stage2_schema_integration.md), `schema` (`Type.*`, `Expr`, `TypeCompiler`, structural fast path, host adapters) + `json_schema` bidirectional bridges, `tests/schema/` corpus, and cross-language benchmark measurements in [Performance](../PERFORMANCE.md#50-stage-2-schema-validators-and-cross-library-comparisons-2026-11-15).
 - **G–H (Stage 3 — State Transitions, Persistent Identity, 3-Way Merge & Host Adapters):** [08. Stage 3: State Transitions and Temporal Semantics](08_stage3_state_transitions.md), `decl-transition/v1` contracts, identity-aware `StateDiff` with stuttering detection, 6-phase execution + `frame` policies, 3-way `checkConcurrentMerge`, pure reducers/guards/updaters, `tests/transition/` corpus, and incremental benchmarks in [Performance](../PERFORMANCE.md#51-stage-3-state-transitions-and-incremental-stuttering-skip-benchmarks-2026-11-15).
 - **I (Stage 4 — AI Agent Workspace, Authority & Anti-Weakening Gates, Audit Chain & MCP):** [09. Stage 4: AI Agents and MCP Integration](09_stage4_mcp_agent_tools.md), [AI agents and MCP](../tooling/06_mcp.md), `AgentWorkspace`, orthogonal `AuthorityPolicy` permissions + `computeRuleDelta` anti-rule-weakening gate, SHA-256 `AuditRecord` chain, `McpServerCore` + `decl mcp` stdio host, and `tests/mcp/` (`== mcp:` + `== mcp-stdio:`) parity.
 
@@ -497,7 +499,8 @@ Official ecosystem references retained from the source plan:
 [Standard Schema](https://standardschema.dev/), and
 [MCP](https://modelcontextprotocol.io/).
 
-The source strategy is dated 2026-10-24 and distinguishes existing Decl
-capabilities from future design proposals. Feature portability, comparative
-performance, market demand, customer value, and temporal semantics remain matters
-for the decision gates above; they are not completed results.
+The original strategy draft was dated 2026-10-24, and technical delivery of
+Work Packages A–I across `decl-ts`, `decl-rs`, and `decl-py` is recorded in
+§11.1. Market demand, customer value, willingness to pay (§9), and any future
+normative surface syntax extensions remain empirical or revision-gated matters
+outside conformance testing.

@@ -1,6 +1,6 @@
 ---
 title: Command line
-description: decl check, evaluate, validate, fmt, and the decl-lsp language server.
+description: decl check, evaluate, validate, fmt, repl, mcp, and the decl-lsp language server.
 sidebar:
   order: 2
 ---
@@ -16,8 +16,12 @@ decl validate cfg.decl --input deployed=doc.json --expect-errors E4001
 decl validate tests/validation               # judge a fixture corpus (valid/ and invalid/)
 decl fmt src/*.decl                          # canonical formatting in place
 decl fmt --check src/*.decl                  # exit 1 when a file is not canonical
+decl repl site.decl                          # interactive evaluation and undo/redo editing session
+decl mcp --model cfg=cfg.decl                # stdio MCP server with policy and audit-chain gates
 decl-lsp                                     # stdio language server for editors
 ```
+
+See [Command line](/tooling/01_cli/), [REPL](/tooling/02_repl/), and [AI agents & MCP](/tooling/06_mcp/) for the full flag sets and JSON-RPC interfaces.
 
 ## Diagnostics
 

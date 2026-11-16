@@ -1,6 +1,6 @@
 # Stage 3 Design: State Transitions and Temporal Semantics
 
-Status: informative design draft, version 0.1, 2026-11-15.
+Status: adopted architecture design — delivered (Stage 3 / Work Packages G–H, 2026-11-15).
 Follow-up design for [05. Semantic Core Strategy](05_semantic_core_strategy.md) §7, §10, and §11
 (Work Packages G–H), building directly on
 [06. Stage 1: Semantic Core Separation](06_stage1_semantic_core.md) and
@@ -294,7 +294,7 @@ inventing a parallel expression interpreter:
    `<T>View` where:
    - Every materialized `defaulted` and `derived` member becomes a `required` typed field (matching
      Stage 2's `mode: 'output'` projection in
-     [07_stage2_schema_integration.md §4.4](07_stage2_schema_integration.md#L623)) and `hidden`
+     [07_stage2_schema_integration.md §4.4](07_stage2_schema_integration.md#44-core-json-schema-draft-2020-12-translation-rules)) and `hidden`
      members and single-snapshot `assert`/`when` rules are stripped so snapshot errors never
      double-fire during Phase 6.
    - Each `ref<U>` member is represented cleanly in two ways:

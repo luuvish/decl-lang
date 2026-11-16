@@ -213,7 +213,7 @@ additions, and removals still invalidate the native grammar build.
 | `make test-typescript` | `npm test -w decl-lang`: the corpus drivers `decl-ts/tests/*_test.ts` through `node --test`, sequentially |
 | `make test-rust` | `cargo test --locked --release`: the corpus drivers `decl-rs/tests/*_test.rs`, sharing `tests/common/` (`examples/api_corpus.rs` is the API corpus driver the harness runs — Cargo's place for a runnable auxiliary the crate does not ship; the reference's is `decl-ts/scripts/api-corpus.ts`, Python's `decl-py/scripts/api_corpus.py`) |
 | `make test-python` | `pytest`: the corpus drivers `decl-py/tests/*_test.py`, and the API's own surface — in `decl-py/.venv`, which `make` creates with the package, its `dev` extra, and the compiled grammar |
-| `make parity` | `tests/parity/differential.py`: every command line (the whole surface), REPL session, API case, and language-server session of the reference against the Rust and Python implementations, byte for byte (exit code, stdout, stderr, answers), and the goldens |
+| `make parity` | `tests/parity/differential.py`: every command line (the whole surface, including `decl mcp` stdio sessions), REPL session, API/IR/schema/transition/MCP case, renderer/YAML case, and language-server session of the reference against the Rust and Python implementations, byte for byte (exit code, stdout, stderr, answers), and the goldens |
 | `make lint`, `make format` | §5, per language or all (`lint-<lang>`, `format-<lang>`) |
 | `make site` | the website: docs synced, the playground bundled, rendered |
 | `make clean`, `make distclean` | build outputs; environments too |
@@ -224,7 +224,8 @@ first; a parity difference is a defect in whichever implementation
 diverges from the specification, never a reason to change the
 expectation; tests are shared data under `tests/` (`validation/`,
 `modules/`, `packages/`, `subsume/`, `golden/`, `repl/`, `api/`, `lsp/`,
-`fmt/`, `cli/`; `tests/README.md`) that all three run, one driver per
+`fmt/`, `cli/`, `render/`, `ir/`, `schema/`, `transition/`, `mcp/`;
+`tests/README.md`) that all three run, one driver per
 corpus in every language, file for file; the internal checks
 (`tests/internal/checks.json`) are defined once and carried by each
 suite under `tests/internal/` in its own code — a per-language test

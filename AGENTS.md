@@ -35,12 +35,12 @@ its phase table when a phase advances.
 
 | Directory | Role | Package |
 |---|---|---|
-| `decl-ts/` | the **reference implementation**: the whole language (parser binding, checker, evaluator, packages, formatter, `decl-lsp`); its platform-neutral core is also what the website's playground runs | npm `decl-lang` |
-| `decl-rs/` | the whole language natively: `decl` (check / evaluate / validate / fmt, packages) and `decl-lsp` | crates.io `decl-lang` |
-| `decl-py/` | the whole language natively: `decl`, `decl-lsp`, and a Python API — no Node.js | PyPI `decl-lang` |
+| `decl-ts/` | the **reference implementation**: the whole language (parser binding, checker, evaluator, packages, formatter, `@render`/YAML, REPL, `decl-lsp`, plus the parser-free semantic core, `Type.*` schemas, transitions, and `AgentWorkspace`/`decl mcp`); its platform-neutral core (`decl-lang/core`) also runs in browsers and edge workers | npm `decl-lang` |
+| `decl-rs/` | the whole language natively: `decl` (`check` / `evaluate` / `validate` / `fmt` / `repl` / `mcp`, packages), `decl-lsp`, and the `decl_lang::core` semantic/schema/transition/MCP API | crates.io `decl-lang` |
+| `decl-py/` | the whole language natively: `decl` (`check` / `evaluate` / `validate` / `fmt` / `repl` / `mcp`), `decl-lsp`, and Python APIs (`decl` + parser-free `decl.core`) — no Node.js | PyPI `decl-lang` |
 | `tree-sitter-decl/` | the single grammar all three use | — |
 | `extension/vscode/`, `extension/zed/` | the editor extensions (docs/tooling/04_extension.md): clients of `decl-lsp`, the grammar's queries; `extension/neovim/`, `extension/helix/`, `extension/emacs/`, `extension/vim/`, `extension/sublime/` are configurations (a mode, a syntax, a package), not extensions, and `extension/smoke-editors.sh` checks them | Marketplace / Open VSX, the Zed registry (planned) |
-| `tests/` | the shared corpora (`validation/`, `modules/`, `packages/`, `subsume/`, `golden/`, `repl/`) and the parity harness (`parity/`) — see `tests/README.md` | — |
+| `tests/` | the shared corpora (`validation/`, `modules/`, `packages/`, `subsume/`, `golden/`, `repl/`, `api/`, `lsp/`, `render/`, `ir/`, `schema/`, `transition/`, `mcp/`, `fmt/`, `cli/`, `internal/`) and the parity harness (`parity/`) — see `tests/README.md` | — |
 
 The three sit side by side at the top level, named by language
 (`decl-ts`, `decl-rs`, `decl-py`) beside the grammar
@@ -61,16 +61,23 @@ in the same-named file everywhere:
 | values, environment, type resolution | `semantics.ts` | `semantics.rs` | `semantics.py` |
 | subsumption ⊑ | `subsume.ts` | `subsume.rs` | `subsume.py` |
 | binding, evaluation, validation, serialization | `engine.ts` | `engine.rs` | `engine.py` |
+| query evaluator | `qengine/` | `qengine/` | `qengine/` |
 | single-module pipeline, source-level report (`evaluateSource`) | `pipeline.ts` | `pipeline.rs` | `pipeline.py` |
 | modules and the universe | `module.ts` | `module.rs` | `module.py` |
 | packages: manifest, resolver, lock | `package.ts` | `package.rs` | `package.py` |
 | static checker, expression inference | `checker.ts`, `infer.ts` | `checker.rs`, `infer.rs` | `checker.py`, `infer.py` |
 | canonical formatter | `fmt.ts` | `fmt.rs` | `fmt.py` |
+| YAML Core Schema and `@render` tooling | `yaml.ts`, `render.ts` | `yaml.rs`, `render.rs` | `yaml.py`, `render.py` |
 | corpus judgment | `conformance.ts` | `conformance.rs` | `conformance.py` |
+| public library API | `api.ts` | `api.rs` | `api.py` |
 | session object (universe + operation log), the REPL | `session.ts`, `repl.ts` | `session.rs`, `repl.rs` | `session.py`, `repl.py` |
+| portable semantic IR (`decl-ir/v1`) and syntax-free core model (`CompiledModel`) | `ir.ts`, `core-model.ts` | `ir.rs`, `core_model.rs` | `ir.py`, `core_model.py` |
+| canonical `Type.*` schemas, symbolic `Expr`, dependency graphs, host adapters, Draft 2020-12 JSON Schema bridge | `schema.ts`, `json-schema.ts` | `schema.rs`, `json_schema.rs` | `schema.py`, `json_schema.py` |
+| state transition contracts (`decl-transition/v1`), entity identity diff, 3-way merge | `transition.ts` | `transition.rs` | `transition.py` |
+| parser-free `AgentWorkspace`, `AuthorityPolicy`, `computeRuleDelta`, `AuditRecord`, `McpServerCore` | `mcp.ts` | `mcp.rs` | `mcp.py` |
 | language server | `lsp-core.ts` (every answer), `lsp.ts` (stdio), `lsp-web.ts` (a web worker) | `lsp.rs` (+ `lsp_main.rs`) | `lsp.py` |
 | command line | `cli.ts` | `cli.rs` (+ `main.rs`) | `cli.py` (+ `__main__.py`) |
-| platform: locating the grammar (Rust and Python compile it in; TypeScript loads a wasm, from disk in `node.ts` or from a URL) and reaching files (TypeScript through a host: the disk under Node, memory in a browser) | `host.ts`, `node.ts`, entries `core.ts` (platform-neutral) / `index.ts` (Node) | `lib.rs` | `_tree_sitter/` |
+| platform and parser-free entries: locating the grammar (Rust and Python compile it in; TypeScript loads a wasm, from disk in `node.ts` or from a URL) and reaching files (TypeScript through a host: disk under Node, memory in a browser) | `host.ts`, `node.ts`, entries `core.ts` (platform-neutral, parser-free core APIs) / `index.ts` (Node) | `lib.rs` (incl. `decl_lang::core`) | `core.py` (parser-free), `_tree_sitter/` |
 
 Rules:
 
@@ -92,8 +99,10 @@ Rules:
   command line: `check` and `evaluate` (with and without `--json`) over
   every fixture and example, documents bound to `input` roots
   (`validate --input`, `evaluate --input`), `fmt` output over every
-  parseable module, package resolution and lock reports, and one scripted
-  `decl-lsp` session. Diagnostic reports therefore have one field order
+  parseable module, `render` YAML/template outputs, package resolution and
+  lock reports, `ir`/`schema`/`transition`/`mcp` API corpora, scripted
+  `decl repl` and `decl mcp` stdio sessions, and scripted `decl-lsp`
+  sessions. Diagnostic reports therefore have one field order
   (§12.2: `file, code, id, severity, message, path, location`; `location` is `{file, line, col}`, 1-based, on compile-time diagnostics) and one file-tag
   rule (the entry module by the path given, other modules by absolute
   path) in all three. CI runs the same gate (`.github/workflows/verify.yml`).

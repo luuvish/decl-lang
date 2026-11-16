@@ -1,6 +1,6 @@
 # Stage 2 Design: Schema and Validator Integration
 
-Status: informative design draft, version 0.5, 2026-11-15.
+Status: adopted architecture design — delivered (Stage 2 / Work Packages E–F, 2026-11-15).
 Follow-up design for [05. Semantic Core Strategy](05_semantic_core_strategy.md) §6 and §11 (Work Packages E–F), building directly on [06. Stage 1: Semantic Core Separation](06_stage1_semantic_core.md).
 
 ## Framing and authority

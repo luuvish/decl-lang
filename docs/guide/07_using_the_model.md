@@ -34,10 +34,16 @@ Run full evaluation or validation for acceptance. A partial Session result
 does not certify rules that have not been evaluated. A warning is also distinct
 from an error; the application decides which severities its workflow accepts.
 
-This workflow uses current input binding and machine-readable reports. It does
-not claim that Decl already supplies an agent runtime, constrained decoding,
-automatic repairs, or an ontology export. Network access, tool calls, human
-approval, and applying a proposed change belong to the host application.
+This workflow uses current input binding and machine-readable reports. For
+programmatic host-language validation and MCP tool interfaces over the same
+deterministic semantics, see [`decl mcp` and `AgentWorkspace`](../tooling/06_mcp.md)
+and the [Semantic Core Strategy](../design/05_semantic_core_strategy.md)
+(`model_describe`, `model_validate`, `model_evaluate`, `model_explain`,
+`model_impact`, and `transition_check`, guarded by an orthogonal
+`AuthorityPolicy`, anti-rule-weakening checks, and SHA-256 hash-chained
+`AuditRecord` logs). Constrained decoding, LLM orchestration, network access,
+human approval, and applying approved changes still belong to the host
+application.
 
 ## A foundation for conceptual models
 

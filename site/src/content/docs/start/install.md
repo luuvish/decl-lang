@@ -9,12 +9,12 @@ The `decl` command ships through four channels. Registry package names differ wh
 
 | Channel | Install | What you get |
 |---|---|---|
-| npm | `npm install -g decl-lang` | The TypeScript reference implementation: `decl` (check, evaluate, validate, fmt) and `decl-lsp`. Needs Node.js ≥ 22. |
-| PyPI | `pip install decl-lang` | The native Python implementation: `decl` (check, evaluate, validate, fmt), `decl-lsp`, and a Python API. No Node.js. |
-| crates.io | `cargo install decl-lang` | The native Rust implementation: `decl` (check, evaluate, validate, fmt) and `decl-lsp`, no Node or wasm. |
+| npm | `npm install -g decl-lang` | The TypeScript reference implementation: `decl` (check, evaluate, validate, fmt, repl, mcp), `decl-lsp`, and `decl-lang/core`. Needs Node.js ≥ 22. |
+| PyPI | `pip install decl-lang` | The native Python implementation: `decl` (check, evaluate, validate, fmt, repl, mcp), `decl-lsp`, and a Python API (`decl`, `decl.core`). No Node.js. |
+| crates.io | `cargo install decl-lang` | The native Rust implementation: `decl` (check, evaluate, validate, fmt, repl, mcp), `decl-lsp`, and `decl_lang::core`, no Node or wasm. |
 | Homebrew | `brew install luuvish/tap/decl-lang` | The npm package through a tap. |
 
-All channels produce **byte-identical output**: the three implementations are held together by a differential test over every example and fixture in the repository — diagnostics, evaluated JSON, formatter output, packages, and a language-server session.
+All channels produce **byte-identical output**: the three implementations are held together by a differential test over every example and fixture in the repository — diagnostics, evaluated JSON, formatter output, packages, MCP tool sessions, and a language-server session.
 
 ## Which one?
 

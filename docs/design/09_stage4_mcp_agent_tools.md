@@ -1,6 +1,6 @@
 # Stage 4 Design: AI Agents and MCP Integration
 
-Status: informative design draft, version 0.1, 2026-11-16.
+Status: adopted architecture design — delivered (Stage 4 / Work Package I, 2026-11-16).
 Follow-up design for [05. Semantic Core Strategy](05_semantic_core_strategy.md) §8, §10, and §11
 (Work Package I), building directly on
 [06. Stage 1: Semantic Core Separation](06_stage1_semantic_core.md),
