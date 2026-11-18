@@ -672,17 +672,19 @@ for label, args in (
         detail[n] = f"ref {describe(ref)} | {n} {describe(nat)}"
     row(label, verdicts, detail)
 
+mcp_version = json.loads((ROOT / "decl-ts/package.json").read_text(encoding="utf-8"))["version"]
 for session_path in mcp_sessions:
     spec = json.loads(session_path.read_text(encoding="utf-8"))
+    expected_lines = [ln.replace("<version>", mcp_version) for ln in spec["expected_stdout_lines"]]
     stdin_text = "\n".join(spec["stdin_lines"]) + "\n"
     ref = outcome(REF, spec["args"], stdin=stdin_text)
     verdicts, detail = {}, {}
     ref_lines = [] if ref[1] == "" else ref[1].rstrip("\n").split("\n")
-    ref_ok = ref[0] == spec["expected_exit"] and ref_lines == spec["expected_stdout_lines"]
+    ref_ok = ref[0] == spec["expected_exit"] and ref_lines == expected_lines
     for n, cmd in RUNTIMES.items():
         nat = outcome(cmd, spec["args"], stdin=stdin_text)
         nat_lines = [] if nat[1] == "" else nat[1].rstrip("\n").split("\n")
-        verdicts[n] = ref_ok and ref == nat and nat_lines == spec["expected_stdout_lines"]
+        verdicts[n] = ref_ok and ref == nat and nat_lines == expected_lines
         detail[n] = f"ref {describe(ref)} | {n} {describe(nat)}"
     row(f"mcp-stdio {spec['name']}", verdicts, detail)
 

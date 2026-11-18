@@ -503,10 +503,17 @@ fn run_case(root: &Path, c: &Value) -> JVal {
             let lines = v_get(c, "request_lines")
                 .map(v_str_list)
                 .unwrap_or_default();
+            let raw_server_info = format!(
+                "\"serverInfo\":{{\"name\":\"decl-mcp\",\"version\":\"{}\"}}",
+                env!("CARGO_PKG_VERSION")
+            );
             let resp_lines: Vec<JVal> = lines
                 .iter()
                 .map(|line| match server.handle_line(line) {
-                    Some(s) => JVal::Str(s),
+                    Some(s) => JVal::Str(s.replace(
+                        &raw_server_info,
+                        "\"serverInfo\":{\"name\":\"decl-mcp\",\"version\":\"<version>\"}",
+                    )),
                     None => JVal::Null,
                 })
                 .collect();

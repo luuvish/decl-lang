@@ -467,7 +467,9 @@ fn decl_mcp_cli_flags_preload_pin_and_sessions() {
             Some(decl_lang::semantics::Value::JArr(xs)) => xs
                 .iter()
                 .map(|x| match x {
-                    decl_lang::semantics::Value::Str(s) => s.to_string(),
+                    decl_lang::semantics::Value::Str(s) => {
+                        s.replace("<version>", env!("CARGO_PKG_VERSION"))
+                    }
                     _ => panic!("expected str stdout line"),
                 })
                 .collect::<Vec<_>>(),

@@ -385,4 +385,7 @@ def test_decl_mcp_cli_flags_preload_pin_and_sessions() -> None:
         )
         assert res.returncode == spec["expected_exit"], f"{spec['name']}: stderr={res.stderr}"
         actual_lines = [] if res.stdout == "" else res.stdout.rstrip("\n").split("\n")
-        assert actual_lines == spec["expected_stdout_lines"], f"{spec['name']} stdout mismatch"
+        expected_lines = [
+            ln.replace("<version>", __version__) for ln in spec["expected_stdout_lines"]
+        ]
+        assert actual_lines == expected_lines, f"{spec['name']} stdout mismatch"

@@ -32,7 +32,7 @@ __all__ = [
     "format_source",
     "validate",
 ]
-__version__ = "0.4.7"
+__version__ = "0.4.8"
 
 
 class Diagnostic(TypedDict, total=False):

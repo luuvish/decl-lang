@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "zed-decl"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "zed_extension_api",
 ]

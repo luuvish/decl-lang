@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from decl.api import __version__
 from decl.core import (
     AgentWorkspace,
     McpServerCore,
@@ -157,7 +158,15 @@ def _run_case(case: dict[str, Any]) -> dict[str, Any]:
     if op == "mcp_protocol":
         ws = _build_workspace_for_case(case)
         server = McpServerCore(ws)
-        response_lines = [server.handle_line(line) for line in (case.get("request_lines") or ())]
+        raw_server_info = f'"serverInfo":{{"name":"decl-mcp","version":"{__version__}"}}'
+        response_lines = [
+            None
+            if (resp := server.handle_line(line)) is None
+            else resp.replace(
+                raw_server_info, '"serverInfo":{"name":"decl-mcp","version":"<version>"}'
+            )
+            for line in (case.get("request_lines") or ())
+        ]
         return {
             "name": name,
             "audit_chain_valid": verify_audit_chain(ws.audit_records()),

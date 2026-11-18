@@ -290,6 +290,7 @@ void test('decl mcp CLI flags, .decl/.schema.json preload, --pin verification, a
     });
     assert.equal(res.status, spec.expected_exit, `${spec.name}: stderr=${res.stderr}`);
     const actualLines = res.stdout === '' ? [] : res.stdout.trimEnd().split('\n');
-    assert.deepEqual(actualLines, spec.expected_stdout_lines, `${spec.name} stdout mismatch`);
+    const expectedLines = spec.expected_stdout_lines.map((l) => l.replaceAll('<version>', pkgVer));
+    assert.deepEqual(actualLines, expectedLines, `${spec.name} stdout mismatch`);
   }
 });

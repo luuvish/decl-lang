@@ -33,8 +33,17 @@ import {
   type ToolSchemaFormat,
   type TransitionIrEnvelope,
 } from '../src/core.ts';
+import { VERSION } from '../src/version.ts';
 
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+function scrubMcpServerVersion(line: string | null): string | null {
+  if (line === null) return null;
+  return line.replaceAll(
+    `"serverInfo":{"name":"decl-mcp","version":${JSON.stringify(VERSION)}}`,
+    `"serverInfo":{"name":"decl-mcp","version":"<version>"}`,
+  );
+}
 
 type Answer = Record<string, unknown>;
 
@@ -1174,7 +1183,7 @@ export function buildCasesSpec(): {
     const srv = new McpServerCore(ws);
     const out: string[] = [];
     for (const line of stdinLines) {
-      const resp = srv.handleLine(line);
+      const resp = scrubMcpServerVersion(srv.handleLine(line));
       if (resp !== null) out.push(resp);
     }
     return out;
@@ -1360,7 +1369,9 @@ export function runCase(c: McpCase): Answer {
     case 'mcp_protocol': {
       const ws = buildWorkspaceForCase(c);
       const server = new McpServerCore(ws);
-      const response_lines = (c.request_lines ?? []).map((line) => server.handleLine(line));
+      const response_lines = (c.request_lines ?? []).map((line) =>
+        scrubMcpServerVersion(server.handleLine(line)),
+      );
       return {
         name: c.name,
         audit_chain_valid: verifyAuditChain(ws.auditRecords()),

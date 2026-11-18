@@ -58,16 +58,18 @@ emits one JSON array of answers preserving exact object key order and canonical
      and `McpServerCore` JSON-RPC 2.0 protocol lines (`initialize` with
      `2025-03-26` and `2024-11-05`, `notifications/initialized`, `ping`,
      `tools/list`, `tools/call` preserving `9007199254740993`, `resources/list`,
-     `resources/read`, parse errors, and unknown methods).
+     `resources/read`, parse errors, and unknown methods); `serverInfo.version`
+     is normalized to `<version>` in `expected.json`.
 7. **`sessions/`**:
    - Scripted stdio `decl mcp` end-to-end conversations (`repair_loop.json`,
      `authority_gate.json`) verified byte-for-byte against `expected_exit` and
-     `expected_stdout_lines`.
+     `expected_stdout_lines` (`<version>` is substituted with the active package
+     version during replay, matching `tests/lsp/`).
 
 The drivers, one per language, each compared with `expected.json` by its suite:
 
 | Language | Driver | Suite |
 |---|---|---|
 | TypeScript | `decl-ts/scripts/mcp-corpus.ts` | `decl-ts/tests/mcp_test.ts` |
-| Rust | `decl-rs/examples/mcp_corpus.rs` (Step 4B) | `decl-rs/tests/mcp_test.rs` (Step 4B) |
-| Python | `decl-py/scripts/mcp_corpus.py` (Step 4B) | `decl-py/tests/mcp_test.py` (Step 4B) |
+| Rust | `decl-rs/examples/mcp_corpus.rs` | `decl-rs/tests/mcp_test.rs` |
+| Python | `decl-py/scripts/mcp_corpus.py` | `decl-py/tests/mcp_test.py` |
