@@ -69,10 +69,10 @@ regex = "1"
 sha2 = "0.11"
 # the API returns roots by name in declaration order, as the reference does
 indexmap = "2"
-rustyline = "18"
+rustyline = "19"
 # a fast allocator for the CLI/LSP binaries only (the library sets none): the
 # engine is allocation-heavy, and the platform allocator dominates at scale (F21)
-mimalloc = "0.1"
+mimalloc = "3.7"
 
 [build-dependencies]
 cc = "1"
