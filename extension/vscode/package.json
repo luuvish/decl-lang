@@ -311,12 +311,12 @@
     "test:web": "npm run build && node scripts/build-tests.mjs && node scripts/build-web-tests.mjs && node dist/test/runWebTest.js"
   },
   "dependencies": {
-    "vscode-languageclient": "^10.1.1"
+    "vscode-languageclient": "^12.0.0"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.7",
     "@types/vscode": "^1.146.0",
-    "@vscode/test-electron": "^3.1.0",
+    "@vscode/test-electron": "^4.0.0",
     "@vscode/test-web": "^0.0.81",
     "esbuild": "^0.28.2",
     "mocha": "^12.0.3"
